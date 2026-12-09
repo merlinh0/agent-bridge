@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bridge.remote import PAIRING_ATTEMPTS, Backend, Bridge
+from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
 
 ME, STRANGER = 111, 999
@@ -104,17 +104,21 @@ def test_pairing_needs_the_printed_code_and_persists(api, agents, settings):
     code = b.pairing_code
     assert code and any(code in line for line in log)
 
-    receive(b, api, text_update(1, "123"), text_update(2, code))
+    receive(b, api, text_update(1, "/start"), text_update(2, "/status"), text_update(3, code))
 
-    assert json.loads(settings.read_text()) == {"user_id": ME, "chat_id": ME, "offset": 3}
-    assert api.sent()[0].startswith("Paired.")
+    assert json.loads(settings.read_text()) == {"user_id": ME, "chat_id": ME, "offset": 4}
+    sent = api.sent()
+    assert sent[:2] == [NOT_PAIRED, NOT_PAIRED] and sent[2].startswith("Paired.")
+    assert b.pairing_failures == 0  # commands are not guesses
     assert Bridge(api, agents.backend(), settings, log.append).settings.user_id == ME
 
 
 def test_pairing_closes_after_too_many_wrong_codes(api, agents, settings):
     b = bridge(api, agents, settings)
     code = b.pairing_code
-    receive(b, api, *(text_update(i, "000000x") for i in range(1, PAIRING_ATTEMPTS + 1)))
+    assert code
+    wrong = f"{(int(code) + 1) % 10**6:06d}"
+    receive(b, api, *(text_update(i, wrong) for i in range(1, PAIRING_ATTEMPTS + 1)))
 
     receive(b, api, text_update(10, code))
 

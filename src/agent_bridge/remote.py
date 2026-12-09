@@ -49,6 +49,8 @@ HELP = """Write anything to talk to the orchestrator: give it a goal, approve it
 
 You get a message here whenever an agent finishes its turn."""
 
+NOT_PAIRED = "This bot is not paired yet. Send the 6-digit code shown in the terminal where `agent-bridge telegram` runs."
+
 
 @dataclass(frozen=True)
 class Backend:
@@ -184,11 +186,19 @@ class Bridge:
 
     def _pair(self, sender: int | None, chat_id: int | None, text: str | None) -> None:
         code = self.pairing_code
+        if sender is None or chat_id is None:
+            return
         if code is None or self.clock() > self.pairing_deadline:
             self.log("A pairing message arrived but no code is valid; restart `agent-bridge telegram` for a new one.")
             return
-        if sender is None or chat_id is None or text is None or not secrets.compare_digest(text.strip(), code):
+        attempt = (text or "").strip()
+        if not (attempt.isdigit() and len(attempt) == len(code)):
+            # /start, /status and the like are not guesses: explain instead of spending an attempt.
+            self.api("sendMessage", {"chat_id": chat_id, "text": NOT_PAIRED})
+            return
+        if not secrets.compare_digest(attempt, code):
             self.pairing_failures += 1
+            self.log(f"Wrong pairing code ({self.pairing_failures}/{PAIRING_ATTEMPTS}).")
             if self.pairing_failures >= PAIRING_ATTEMPTS:
                 self.pairing_code = None
                 self.log("Too many wrong pairing codes: pairing is closed. Restart `agent-bridge telegram` for a new code.")
