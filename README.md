@@ -165,6 +165,36 @@ agent-bridge notify on     # off to remove
 
 This installs a small omp hook (`~/.omp/agent/hooks/post/agent-bridge-notify.ts`). Every omp session started afterwards, in Tern or not, with or without agent-bridge, shows a notification when it finishes a turn and waits for input (macOS; Linux uses `notify-send` when available). Subagents and `omp -p` runs stay silent.
 
+## Telegram
+
+Drive your agents from your phone. A Telegram bot sits in front of an **orchestrator**: a long-lived omp session in its own Tern tab with the agent-bridge tools.
+
+1. In Telegram, open @BotFather, send `/newbot`, and pick a name and a username ending in `bot`. BotFather replies with a token.
+2. Store the token in the macOS Keychain (paste it at the hidden prompt). On Linux, set `AGENT_BRIDGE_TELEGRAM_TOKEN` instead.
+   ```sh
+   security add-generic-password -U -a "$USER" -s agent-bridge-telegram -w
+   ```
+3. Run the bot, and keep it running: a Tern tab works.
+   ```sh
+   agent-bridge telegram
+   ```
+   The first run prints a 6-digit pairing code. Open your bot in Telegram, press **Start**, and send the code within 10 minutes. From then on the bot obeys that account only. `agent-bridge telegram --unpair` forgets it.
+
+What you can do:
+
+- **Write anything.** The text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies in the chat. The first message starts the orchestrator.
+- **Use commands.** `/status`, `/report <agent>`, `/diff <agent>`, `/screen <agent>` (approvals, dialogs), and `/to <agent> <message>` to talk to one agent directly.
+- **Get notified.** When an agent finishes its turn, the bot posts its report with **Report**, **Diff** and **Screen** buttons. A stalled agent gets one warning.
+
+Security:
+
+- The bot uses long polling, so nothing on your machine listens on the network.
+- Messages from any other account and from group chats are ignored.
+- After 5 wrong pairing codes, pairing closes.
+- The token never appears in logs or errors.
+- `auto_approve` keeps its terminal-only switch.
+- Only text messages are supported for now.
+
 ## Configuration
 
 | Environment variable | Default |

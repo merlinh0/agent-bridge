@@ -5,6 +5,7 @@ No test talks to a real terminal, omp or Claude Code.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -48,6 +49,15 @@ def git(cwd: Path, *args: str) -> str:
         capture_output=True,
         text=True,
     ).stdout
+
+
+def say(agent: dict, role: str, stop: str | None = None, text: str = "") -> None:
+    """Append a message to an omp agent's transcript."""
+    directory = Path(agent["session_dir"])
+    path = next(iter(directory.glob("*.jsonl")), directory / "session.jsonl")
+    entry = {"type": "message", "message": {"role": role, "stopReason": stop, "content": [{"type": "text", "text": text}]}}
+    with path.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
 
 
 @pytest.fixture

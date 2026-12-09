@@ -19,6 +19,10 @@
   that act until allowed, and keeps asking for the destructive ones (`stop_agent`, `press_keys`).
 - Tern plugin (`tern-plugin/`): an Agents panel (state, model, report, diff, jump to the agent's tab), a palette
   command and a widget counting agents; backed by the new `agent-bridge status [--json]` and `agent-bridge diff`.
+- `agent-bridge telegram`: drive the agents from a phone. Plain text goes to an orchestrator (a long-lived omp
+  session with the agent-bridge tools, in its own Tern tab); `/status`, `/report`, `/diff`, `/screen` and `/to`
+  read or message one agent; finished turns and stalls are posted with Report / Diff / Screen buttons. Long
+  polling (no open port), one paired account, token kept in the macOS Keychain and out of every error message.
 - `agent-bridge notify on`: an omp hook that shows a desktop notification when a session finishes its turn.
 - Hardened for untrusted tool arguments: validated agent names, confined session files, no shell or option
   parsing of caller text, fail-closed cleanup, `auto_approve` off until the user enables it, nothing typed

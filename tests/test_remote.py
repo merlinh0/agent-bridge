@@ -1,0 +1,265 @@
+"""The Telegram bridge, against a fake Bot API and fake agents."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+
+import pytest
+
+from agent_bridge.remote import PAIRING_ATTEMPTS, Backend, Bridge
+from agent_bridge.telegram import TelegramError
+
+ME, STRANGER = 111, 999
+
+
+class FakeApi:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.updates: list[dict] = []
+
+    def __call__(self, method: str, params: dict) -> object:
+        self.calls.append((method, params))
+        if method == "getUpdates":
+            pending, self.updates = [u for u in self.updates if u["update_id"] >= params["offset"]], []
+            return pending
+        return True
+
+    def sent(self) -> list[str]:
+        return [p["text"] for m, p in self.calls if m == "sendMessage"]
+
+    def last_buttons(self) -> list[str]:
+        markup = next(p for m, p in reversed(self.calls) if m == "sendMessage")["reply_markup"]
+        return [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
+
+
+class FakeAgents:
+    def __init__(self) -> None:
+        self.states: dict[str, dict] = {}
+        self.reports: dict[str, dict] = {}
+        self.to_orchestrator: list[str] = []
+        self.to_agent: list[tuple[str, str]] = []
+
+    def backend(self) -> Backend:
+        return Backend(
+            statuses=lambda: [{"model": "m", **s} for s in self.states.values()],
+            report=self._report,
+            diff_stat=lambda name: f"{name}: 2 files changed",
+            screen=lambda name: f"{name} screen",
+            message_agent=lambda name, text: self.to_agent.append((name, text)) or "typed into live session",
+            message_orchestrator=lambda text: self.to_orchestrator.append(text) or "typed into live session",
+        )
+
+    def _report(self, name: str) -> dict:
+        if name not in self.states:
+            raise ValueError(f"unknown agent {name!r}")
+        return {**self.states[name], **self.reports.get(name, {})}
+
+    def set(self, name: str, state: str, **fields) -> None:
+        self.states[name] = {"name": name, "state": state, **fields}
+
+
+def text_update(update_id: int, text: str, sender: int = ME, chat_type: str = "private") -> dict:
+    return {"update_id": update_id, "message": {"from": {"id": sender}, "chat": {"id": sender, "type": chat_type}, "text": text}}
+
+
+@pytest.fixture
+def api() -> FakeApi:
+    return FakeApi()
+
+
+@pytest.fixture
+def agents() -> FakeAgents:
+    return FakeAgents()
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Path:
+    return tmp_path / "telegram.json"
+
+
+def paired(settings: Path) -> Path:
+    settings.write_text(json.dumps({"user_id": ME, "chat_id": ME, "offset": 0}))
+    return settings
+
+
+def bridge(api: FakeApi, agents: FakeAgents, settings: Path, log: list[str] | None = None) -> Bridge:
+    b = Bridge(api, agents.backend(), settings, (log if log is not None else []).append, clock=lambda: 0.0)
+    b.start()
+    return b
+
+
+def receive(b: Bridge, api: FakeApi, *updates: dict) -> None:
+    api.updates = list(updates)
+    b.poll(timeout=0)
+
+
+# ---------------------------------------------------------------- pairing and access
+
+
+def test_pairing_needs_the_printed_code_and_persists(api, agents, settings):
+    log: list[str] = []
+    b = bridge(api, agents, settings, log)
+    code = b.pairing_code
+    assert code and any(code in line for line in log)
+
+    receive(b, api, text_update(1, "123"), text_update(2, code))
+
+    assert json.loads(settings.read_text()) == {"user_id": ME, "chat_id": ME, "offset": 3}
+    assert api.sent()[0].startswith("Paired.")
+    assert Bridge(api, agents.backend(), settings, log.append).settings.user_id == ME
+
+
+def test_pairing_closes_after_too_many_wrong_codes(api, agents, settings):
+    b = bridge(api, agents, settings)
+    code = b.pairing_code
+    receive(b, api, *(text_update(i, "000000x") for i in range(1, PAIRING_ATTEMPTS + 1)))
+
+    receive(b, api, text_update(10, code))
+
+    assert b.settings.user_id is None and api.sent() == []
+
+
+def test_strangers_and_group_chats_are_ignored(api, agents, settings):
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, text_update(1, "delete everything", sender=STRANGER), text_update(2, "ship it", chat_type="group"))
+
+    assert agents.to_orchestrator == [] and api.sent() == []
+
+
+def test_offset_is_saved_before_handling_so_a_failing_update_is_not_replayed(api, agents, settings):
+    b = bridge(api, agents, paired(settings))
+    b.backend = dataclasses.replace(b.backend, message_orchestrator=lambda text: 1 / 0)
+
+    with pytest.raises(ZeroDivisionError):
+        receive(b, api, text_update(7, "hello"))
+
+    assert json.loads(settings.read_text())["offset"] == 8
+
+
+# ---------------------------------------------------------------- commands
+
+
+def test_plain_text_goes_to_the_orchestrator(api, agents, settings):
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, text_update(1, "Add CSV export to the reports page"))
+
+    assert agents.to_orchestrator == ["Add CSV export to the reports page"]
+    assert api.sent() == ["✓ typed into live session"]
+
+
+def test_to_messages_one_agent(api, agents, settings):
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, text_update(1, "/to fix-cache use the existing helper"), text_update(2, "/to fix-cache"))
+
+    assert agents.to_agent == [("fix-cache", "use the existing helper")]
+    assert api.sent() == ["✓ fix-cache: typed into live session", "⚠ Usage: /to <agent> <message>"]
+
+
+def test_status_and_errors_are_readable(api, agents, settings):
+    agents.set("fix-cache", "working", branch="agent/fix-cache", warning="may be waiting on an approval")
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, text_update(1, "/status@merlinn_forge_bot"), text_update(2, "/report nope"), text_update(3, "/frobnicate"))
+
+    assert api.sent() == [
+        "fix-cache · working · m · agent/fix-cache\n  ⚠ may be waiting on an approval",
+        "⚠ unknown agent 'nope'",
+        "Unknown command /frobnicate. Send /help for the list.",
+    ]
+
+
+def test_buttons_run_the_matching_command(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+    press = {
+        "update_id": 1,
+        "callback_query": {
+            "id": "cb",
+            "from": {"id": ME},
+            "data": "diff:fix-cache",
+            "message": {"chat": {"id": ME, "type": "private"}},
+        },
+    }
+
+    receive(b, api, press)
+
+    assert ("answerCallbackQuery", {"callback_query_id": "cb"}) in api.calls
+    assert api.sent() == ["fix-cache: 2 files changed"]
+
+
+def test_non_text_messages_get_an_explanation(api, agents, settings):
+    b = bridge(api, agents, paired(settings))
+    voice = {"update_id": 1, "message": {"from": {"id": ME}, "chat": {"id": ME, "type": "private"}, "voice": {"file_id": "x"}}}
+
+    receive(b, api, voice)
+
+    assert api.sent() == ["Only text messages are supported for now."] and agents.to_orchestrator == []
+
+
+# ---------------------------------------------------------------- notifications
+
+
+def test_finished_turn_posts_an_excerpt_with_buttons(api, agents, settings):
+    agents.set("fix-cache", "working", branch="agent/fix-cache")
+    b = bridge(api, agents, paired(settings))
+    agents.set("fix-cache", "idle", branch="agent/fix-cache")
+    agents.reports["fix-cache"] = {"last_message": "x" * 5000, "diffstat_vs_base": "2 files changed"}
+
+    b.tick()
+    b.tick()
+
+    (message,) = api.sent()
+    assert message.startswith("fix-cache: finished its turn · agent/fix-cache\n2 files changed\n\nxxx")
+    assert message.endswith("…") and len(message) < 1700
+    assert api.last_buttons() == ["report:fix-cache", "diff:fix-cache", "screen:fix-cache"]
+
+
+def test_orchestrator_reply_is_posted_in_full(api, agents, settings):
+    agents.set("orchestrator", "idle")
+    b = bridge(api, agents, paired(settings))
+    agents.set("orchestrator", "working")
+    b.tick()
+    agents.set("orchestrator", "idle")
+    agents.reports["orchestrator"] = {"last_message": "Plan:\n" + "line\n" * 1200}
+
+    b.tick()
+
+    sent = api.sent()
+    assert len(sent) == 2 and sent[0].startswith("Plan:") and all(len(s) <= 4096 for s in sent)
+
+
+def test_agent_created_after_start_is_reported_when_done(api, agents, settings):
+    agents.set("already-idle", "idle")
+    b = bridge(api, agents, paired(settings))
+    agents.set("new-one", "idle")
+
+    b.tick()
+
+    assert [s.split(":")[0] for s in api.sent()] == ["new-one"]
+
+
+def test_warning_is_posted_once(api, agents, settings):
+    agents.set("fix-cache", "working")
+    b = bridge(api, agents, paired(settings))
+    agents.set("fix-cache", "working", warning="may be waiting on an approval")
+
+    b.tick()
+    b.tick()
+
+    assert api.sent() == ["⚠ fix-cache: may be waiting on an approval"]
+    assert api.last_buttons() == ["screen:fix-cache"]
+
+
+def test_invalid_token_stops_the_loop(api, agents, settings):
+    def unauthorized(method, params):
+        raise TelegramError(method, "HTTP 401: Unauthorized", 401)
+
+    b = Bridge(unauthorized, agents.backend(), paired(settings), [].append)
+
+    with pytest.raises(TelegramError, match="401"):
+        b.run_forever()

@@ -153,6 +153,36 @@ agent-bridge notify on     # off pour les retirer
 
 Cela installe un petit hook omp (`~/.omp/agent/hooks/post/agent-bridge-notify.ts`). Chaque session omp lancée ensuite, dans Tern ou non, avec ou sans agent-bridge, affiche une notification quand elle finit un tour et attend la suite (macOS ; sous Linux, `notify-send` s'il est installé). Les sous-agents et les lancements `omp -p` restent silencieux.
 
+## Telegram
+
+Pilote tes agents depuis ton téléphone. Un bot Telegram sert d'entrée à un **orchestrateur** : une session omp qui reste ouverte dans son propre onglet Tern, avec les outils agent-bridge.
+
+1. Dans Telegram, ouvre @BotFather, envoie `/newbot`, puis choisis un nom et un identifiant qui finit par `bot`. BotFather répond avec un token.
+2. Range le token dans le Trousseau macOS (colle-le à l'invite, qui n'affiche rien). Sous Linux, utilise plutôt la variable `AGENT_BRIDGE_TELEGRAM_TOKEN`.
+   ```sh
+   security add-generic-password -U -a "$USER" -s agent-bridge-telegram -w
+   ```
+3. Lance le bot et laisse-le tourner (un onglet Tern suffit) :
+   ```sh
+   agent-bridge telegram
+   ```
+   Au premier lancement, un code de 6 chiffres s'affiche. Ouvre ton bot dans Telegram, appuie sur **Démarrer** et envoie le code dans les 10 minutes. Ensuite, le bot n'obéit qu'à ce compte. `agent-bridge telegram --unpair` l'oublie.
+
+Ce que tu peux faire :
+
+- **Écrire n'importe quoi.** Le texte part à l'orchestrateur. Il propose un plan, lance les agents quand tu dis go, et te répond dans la conversation. Ton premier message démarre l'orchestrateur.
+- **Utiliser les commandes.** `/status`, `/report <agent>`, `/diff <agent>`, `/screen <agent>` (validations, boîtes de dialogue), et `/to <agent> <message>` pour parler directement à un agent.
+- **Être prévenu.** Quand un agent finit son tour, le bot envoie son rapport avec les boutons **Report**, **Diff** et **Screen**. Un agent bloqué déclenche un seul avertissement.
+
+Sécurité :
+
+- Le bot fonctionne en long polling : rien n'écoute sur le réseau de ta machine.
+- Les messages des autres comptes et des groupes sont ignorés.
+- Après 5 codes faux, l'appairage se ferme.
+- Le token n'apparaît jamais dans les journaux ni dans les erreurs.
+- `auto_approve` ne s'active toujours que depuis le terminal.
+- Seuls les messages texte sont pris en charge pour l'instant.
+
 ## FAQ
 
 **Comment faire tourner plusieurs agents en parallèle sans conflit ?** Une copie du dépôt et une branche par agent. Tu fusionnes les branches que tu acceptes, puis tu appelles `stop_agent(cleanup=True)`. Avec ovnfs, les commits d'un agent restent dans sa copie jusqu'à ce que tu les ramènes avec `ovnfs apply agent-bridge-<nom> --branch agent/<nom>` (`get_agent` donne la commande exacte).

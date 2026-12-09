@@ -8,19 +8,10 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import git
+from conftest import git, say
 
 from agent_bridge import server, store, tern
 from agent_bridge import transcripts as tr
-
-
-def say(agent: dict, role: str, stop: str | None = None, text: str = "") -> None:
-    """Append a message to an omp agent's transcript."""
-    directory = Path(agent["session_dir"])
-    path = next(iter(directory.glob("*.jsonl")), directory / "session.jsonl")
-    entry = {"type": "message", "message": {"role": role, "stopReason": stop, "content": [{"type": "text", "text": text}]}}
-    with path.open("a") as f:
-        f.write(json.dumps(entry) + "\n")
 
 
 def start(repo, **kwargs) -> dict:

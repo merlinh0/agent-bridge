@@ -1,0 +1,303 @@
+"""Drive the agents from a phone: a Telegram bot in front of the orchestrator.
+
+- Plain text goes to the orchestrator session (orchestrator.py), which plans and starts agents.
+- Commands read or message one agent directly: /status, /report, /diff, /screen, /to.
+- When an agent finishes its turn the bot posts its report, with buttons for the full report, the
+  diff and the screen. When the orchestrator finishes a turn, its reply is posted in full.
+
+Only one Telegram account controls the bot: the one that sends the pairing code printed in the
+terminal. Messages from anyone else, and from group chats, are ignored.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import store
+from .agents import BUSY
+from .telegram import TelegramError, Transport, chunks
+
+POLL_SECONDS = 10  # long-poll length; also how often agents' states are checked
+RETRY_SECONDS = 5
+PAIRING_SECONDS = 600
+PAIRING_ATTEMPTS = 5
+REPORT_EXCERPT = 1500
+ORCHESTRATOR = "orchestrator"
+FATAL_STATUSES = (401, 404)  # the token is wrong or revoked: retrying cannot help
+
+COMMANDS = [
+    ("status", "Every agent and its state"),
+    ("report", "<agent> Its latest report"),
+    ("diff", "<agent> Files it changed"),
+    ("screen", "<agent> What its tab shows"),
+    ("to", "<agent> <message> Message one agent"),
+    ("help", "How to use this bot"),
+]
+
+HELP = """Write anything to talk to the orchestrator: give it a goal, approve its plan, ask for changes.
+
+/status – every agent and its state
+/report <agent> – its latest report
+/diff <agent> – the files it changed
+/screen <agent> – what its tab shows (approvals, dialogs)
+/to <agent> <message> – message one agent directly
+
+You get a message here whenever an agent finishes its turn."""
+
+
+@dataclass(frozen=True)
+class Backend:
+    """What the bot can do with the agents. The live one is in `live_backend`; tests pass fakes."""
+
+    statuses: Callable[[], list[dict]]
+    report: Callable[[str], dict]
+    diff_stat: Callable[[str], str]
+    screen: Callable[[str], str]
+    message_agent: Callable[[str, str], str]
+    message_orchestrator: Callable[[str], str]
+
+
+def live_backend(server_command: list[str]) -> Backend:
+    from . import agents, orchestrator, server, tern
+
+    return Backend(
+        statuses=lambda: agents.statuses(None),
+        report=lambda name: agents.report(store.load(name), tern.scan()),
+        diff_stat=lambda name: agents.diff(store.load(name), stat_only=True),
+        screen=lambda name: server.capture_screen(name, lines=40),
+        message_agent=lambda name, text: server.send_message(name, text)["delivered"],
+        message_orchestrator=lambda text: orchestrator.send(text, server_command),
+    )
+
+
+@dataclass
+class Settings:
+    user_id: int | None = None
+    chat_id: int | None = None
+    offset: int = 0
+
+    @classmethod
+    def load(cls, path: Path) -> Settings:
+        if not path.exists():
+            return cls()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            settings = cls(data.get("user_id"), data.get("chat_id"), data.get("offset", 0))
+        except (ValueError, AttributeError) as e:
+            raise RuntimeError(f"{path} is corrupt ({e}); delete it and pair again") from e
+        if not all(isinstance(v, int) or v is None for v in (settings.user_id, settings.chat_id)) or not isinstance(
+            settings.offset, int
+        ):
+            raise RuntimeError(f"{path} has unexpected values; delete it and pair again")
+        return settings
+
+    def save(self, path: Path) -> None:
+        store.write_json(path, {"user_id": self.user_id, "chat_id": self.chat_id, "offset": self.offset})
+
+
+class Bridge:
+    def __init__(
+        self,
+        api: Transport,
+        backend: Backend,
+        settings_path: Path,
+        log: Callable[[str], None],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.api, self.backend, self.settings_path, self.log, self.clock = api, backend, settings_path, log, clock
+        self.settings = Settings.load(settings_path)
+        self.pairing_code: str | None = None
+        self.pairing_deadline = 0.0
+        self.pairing_failures = 0
+        self.seen: dict[str, str] = {}
+        self.warned: set[str] = set()
+
+    # ------------------------------------------------------------ lifecycle
+
+    def start(self) -> None:
+        if self.settings.user_id is None:
+            self.pairing_code = f"{secrets.randbelow(10**6):06d}"
+            self.pairing_deadline = self.clock() + PAIRING_SECONDS
+            self.log(
+                f"Pairing code: {self.pairing_code}. Send it to your bot from Telegram within {PAIRING_SECONDS // 60} minutes."
+            )
+        self.api("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in COMMANDS]})
+        for status in self.backend.statuses():
+            self.seen[status["name"]] = status["state"]
+            if status.get("warning"):
+                self.warned.add(status["name"])
+
+    def run_forever(self) -> None:
+        self.start()
+        self.log("Listening. Stop with Ctrl-C.")
+        while True:
+            try:
+                self.poll()
+                self.tick()
+            except TelegramError as e:
+                if e.status in FATAL_STATUSES:
+                    raise
+                self.log(f"{e}; retrying in {RETRY_SECONDS}s")
+                time.sleep(RETRY_SECONDS)
+
+    def poll(self, timeout: int = POLL_SECONDS) -> None:
+        updates = self.api(
+            "getUpdates", {"offset": self.settings.offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]}
+        )
+        for update in updates if isinstance(updates, list) else []:
+            # Acknowledge first: an update that makes a handler fail is not replayed forever,
+            # and a command that acts (a message to an agent) is never run twice.
+            self.settings.offset = update["update_id"] + 1
+            self.settings.save(self.settings_path)
+            self.handle(update)
+
+    # ------------------------------------------------------------ incoming
+
+    def handle(self, update: dict) -> None:
+        callback, message = update.get("callback_query"), update.get("message")
+        source = callback or message
+        if not source:
+            return
+        chat = (callback["message"] if callback else message).get("chat", {})
+        sender = source.get("from", {}).get("id")
+        if chat.get("type") != "private":
+            return  # in a group, other members would see the agents' reports
+        if self.settings.user_id is None:
+            self._pair(sender, chat.get("id"), None if callback else message.get("text"))
+            return
+        if sender != self.settings.user_id:
+            self.log(f"Ignored a message from Telegram user {sender}: not the paired account.")
+            return
+        if callback:
+            self.api("answerCallbackQuery", {"callback_query_id": callback["id"]})
+            action, _, name = str(callback.get("data", "")).partition(":")
+            self._run(action, name)
+        elif isinstance(text := message.get("text"), str):
+            self._text(text)
+        else:
+            self.send("Only text messages are supported for now.")
+
+    def _pair(self, sender: int | None, chat_id: int | None, text: str | None) -> None:
+        code = self.pairing_code
+        if code is None or self.clock() > self.pairing_deadline:
+            self.log("A pairing message arrived but no code is valid; restart `agent-bridge telegram` for a new one.")
+            return
+        if sender is None or chat_id is None or text is None or not secrets.compare_digest(text.strip(), code):
+            self.pairing_failures += 1
+            if self.pairing_failures >= PAIRING_ATTEMPTS:
+                self.pairing_code = None
+                self.log("Too many wrong pairing codes: pairing is closed. Restart `agent-bridge telegram` for a new code.")
+            return
+        self.settings.user_id, self.settings.chat_id = sender, chat_id
+        self.settings.save(self.settings_path)
+        self.pairing_code = None
+        self.log(f"Paired with Telegram user {sender}.")
+        self.send("Paired. " + HELP)
+
+    def _text(self, text: str) -> None:
+        if not text.startswith("/"):
+            self._run("orchestrator", text)
+            return
+        command, _, rest = text[1:].partition(" ")
+        self._run(command.split("@", 1)[0].lower(), rest.strip())
+
+    def _run(self, action: str, argument: str) -> None:
+        try:
+            self._dispatch(action, argument)
+        except (RuntimeError, ValueError, PermissionError) as e:
+            self.send(f"⚠ {e}")
+
+    def _dispatch(self, action: str, argument: str) -> None:
+        if action in ("start", "help"):
+            self.send(HELP)
+        elif action == "status":
+            self.send(self._status_text())
+        elif action == "orchestrator":
+            self.send(f"✓ {self.backend.message_orchestrator(argument)}")
+        elif action in ("report", "diff", "screen", "to") and not argument:
+            self.send(f"Usage: /{action} <agent>{' <message>' if action == 'to' else ''}")
+        elif action == "report":
+            self._send_report(argument, self.backend.report(argument), excerpt=False)
+        elif action == "diff":
+            self.send(self.backend.diff_stat(argument) or "No changes.")
+        elif action == "screen":
+            self.send(self.backend.screen(argument))
+        elif action == "to":
+            name, _, text = argument.partition(" ")
+            if not text.strip():
+                raise ValueError("Usage: /to <agent> <message>")
+            self.send(f"✓ {name}: {self.backend.message_agent(name, text.strip())}")
+        else:
+            self.send(f"Unknown command /{action}. Send /help for the list.")
+
+    # ------------------------------------------------------------ outgoing
+
+    def tick(self) -> None:
+        """Post what changed since the last check: finished turns and new warnings."""
+        for status in self.backend.statuses():
+            name, state = status["name"], status["state"]
+            # An agent unknown at start-up was created since: it counts as busy until seen finished.
+            before = self.seen.get(name, "starting")
+            self.seen[name] = state
+            if before in BUSY and state not in BUSY:
+                self._finished(name, state)
+            if warning := status.get("warning"):
+                if name not in self.warned:
+                    self.warned.add(name)
+                    self.send(f"⚠ {name}: {warning}", buttons=_buttons(name, ("screen",)))
+            else:
+                self.warned.discard(name)
+
+    def _finished(self, name: str, state: str) -> None:
+        try:
+            report = self.backend.report(name)
+        except (RuntimeError, ValueError) as e:
+            self.send(f"{name} is {state}, but its report could not be read: {e}")
+            return
+        if name == ORCHESTRATOR:
+            self.send(report.get("last_message") or "(the orchestrator ended its turn without a message)")
+            return
+        self._send_report(name, report, excerpt=True)
+
+    def _send_report(self, name: str, report: dict, excerpt: bool) -> None:
+        verb = {"idle": "finished its turn", "exited": "exited", "closed": "tab was closed"}.get(report["state"], report["state"])
+        lines = [f"{name}: {verb}" + (f" · {report['branch']}" if report.get("branch") else "")]
+        if report.get("diffstat_vs_base"):
+            lines.append(report["diffstat_vs_base"])
+        if report.get("warning"):
+            lines.append(f"⚠ {report['warning']}")
+        body = report.get("last_message") or "(no message)"
+        if excerpt and len(body) > REPORT_EXCERPT:
+            body = body[:REPORT_EXCERPT].rstrip() + "…"
+        actions = ("report", "diff", "screen") if excerpt else ("diff", "screen")
+        self.send("\n".join(lines) + "\n\n" + body, buttons=_buttons(name, actions))
+
+    def _status_text(self) -> str:
+        statuses = self.backend.statuses()
+        if not statuses:
+            return "No agents."
+        lines = []
+        for s in statuses:
+            lines.append(f"{s['name']} · {s['state']} · {s['model']}" + (f" · {s['branch']}" if s.get("branch") else ""))
+            if s.get("warning"):
+                lines.append(f"  ⚠ {s['warning']}")
+        return "\n".join(lines)
+
+    def send(self, text: str, buttons: list[list[dict]] | None = None) -> None:
+        if self.settings.chat_id is None:
+            return
+        parts = chunks(text)
+        for i, part in enumerate(parts):
+            params: dict = {"chat_id": self.settings.chat_id, "text": part}
+            if buttons and i == len(parts) - 1:
+                params["reply_markup"] = {"inline_keyboard": buttons}
+            self.api("sendMessage", params)
+
+
+def _buttons(name: str, actions: tuple[str, ...]) -> list[list[dict]]:
+    return [[{"text": action.capitalize(), "callback_data": f"{action}:{name}"} for action in actions]]

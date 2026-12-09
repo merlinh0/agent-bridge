@@ -235,6 +235,25 @@ def cmd_notify(args: argparse.Namespace) -> None:
     print(f"Notifications on ({NOTIFY_HOOK}). omp sessions started from now on will notify you when they finish a turn.")
 
 
+def cmd_telegram(args: argparse.Namespace) -> None:
+    """Run the Telegram bot in the foreground: messages go to the orchestrator, agents report back."""
+    from . import remote, telegram
+
+    settings = store.STATE / "telegram.json"
+    if args.unpair:
+        settings.unlink(missing_ok=True)
+        print("Unpaired. The next `agent-bridge telegram` prints a new pairing code.")
+        return
+    store.ensure_dirs()
+    api = telegram.http_transport(telegram.read_token(os.environ))
+    bot = api("getMe", {})
+    print(f"Telegram bot @{bot['username']} (https://t.me/{bot['username']})")
+    try:
+        remote.Bridge(api, remote.live_backend(server_command()), settings, lambda line: print(line, flush=True)).run_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog=SERVER_NAME, description="Orchestrate coding agents in Tern from Claude.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -259,6 +278,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("notify", help="desktop notification when an omp session finishes its turn")
     p.add_argument("state", choices=["on", "off"])
+    p = sub.add_parser("telegram", help="drive your agents from Telegram (runs in the foreground)")
+    p.add_argument("--unpair", action="store_true", help="forget the paired Telegram account")
     args = parser.parse_args(argv)
     commands = {
         "install": cmd_install,
@@ -269,6 +290,7 @@ def main(argv: list[str] | None = None) -> None:
         "diff": cmd_diff,
         "auto-approve": cmd_auto_approve,
         "notify": cmd_notify,
+        "telegram": cmd_telegram,
     }
     if args.cmd not in commands:
         from .server import run
