@@ -20,20 +20,36 @@ class FakeApi:
         self.calls: list[tuple[str, dict]] = []
         self.updates: list[dict] = []
         self.failing: set[str] = set()  # methods that raise like a Telegram outage
+        self.settings_calls: list[dict] = []
+        self.live_threads: dict[int, str] = {}  # topics that exist: thread id → name
+        self.topic_ids: dict[str, int] = {}  # the latest topic created for each name
+        self.next_thread = 1000
 
     def __call__(self, method: str, params: dict) -> object:
         if method in self.failing:
             raise TelegramError(method, "HTTP 502: Bad Gateway", 502)
+        if method == "sendMessage" and "message_thread_id" in params and params["message_thread_id"] not in self.live_threads:
+            raise TelegramError(method, "HTTP 400: Bad Request: message thread not found", 400)
         self.calls.append((method, params))
         if method == "getFile":
             return {"file_id": params["file_id"], "file_path": f"voice/{params['file_id']}.oga"}
         if method == "getUpdates":
             pending, self.updates = [u for u in self.updates if u["update_id"] >= params["offset"]], []
             return pending
+        if method == "setMySettings":
+            self.settings_calls.append(params)
+        if method == "createForumTopic":
+            thread = self.next_thread = self.next_thread + 1
+            self.live_threads[thread] = params["name"]
+            self.topic_ids[params["name"]] = thread
+            return {"message_thread_id": thread, "name": params["name"]}
         return True
 
     def sent(self) -> list[str]:
         return [p["text"] for m, p in self.calls if m == "sendMessage"]
+
+    def thread_of_last(self) -> int | None:
+        return next(p for m, p in reversed(self.calls) if m == "sendMessage").get("message_thread_id")
 
     def reactions(self) -> list[tuple[int, str]]:
         return [(p["message_id"], p["reaction"][0]["emoji"]) for m, p in self.calls if m == "setMessageReaction"]
@@ -129,7 +145,7 @@ def test_pairing_needs_the_printed_code_and_persists(api, agents, settings):
 
     receive(b, api, text_update(1, "/start"), text_update(2, "/status"), text_update(3, code))
 
-    assert json.loads(settings.read_text()) == {"user_id": ME, "chat_id": ME, "offset": 4}
+    assert json.loads(settings.read_text()) == {"user_id": ME, "chat_id": ME, "offset": 4, "topics": {}}
     sent = api.sent()
     assert sent[:2] == [NOT_PAIRED, NOT_PAIRED] and sent[2].startswith("Paired.")
     assert b.pairing_failures == 0  # commands are not guesses
@@ -233,6 +249,19 @@ def voice_update(update_id: int, **voice: object) -> dict:
     return {"update_id": update_id, "message": message}
 
 
+def callback_update(update_id: int, data: str, thread: int | None = None) -> dict:
+    message = {"chat": {"id": ME, "type": "private"}}
+    if thread is not None:
+        message["message_thread_id"] = thread
+    return {"update_id": update_id, "callback_query": {"id": "cb", "from": {"id": ME}, "data": data, "message": message}}
+
+
+def in_topic(update: dict, thread: int) -> dict:
+    update["message"]["message_thread_id"] = thread
+    update["message"]["is_topic_message"] = True
+    return update
+
+
 def test_a_voice_note_is_transcribed_and_sent_to_the_orchestrator_with_only_a_reaction(api, agents, settings):
     b = bridge(api, agents, paired(settings))
 
@@ -279,33 +308,91 @@ def test_other_media_get_an_explanation(api, agents, settings):
 # ---------------------------------------------------------------- notifications
 
 
-def test_finished_turn_posts_an_excerpt_with_buttons(api, agents, settings):
+def test_finished_turn_posts_one_line_in_its_topic_with_buttons(api, agents, settings):
     agents.set("fix-cache", "working", branch="agent/fix-cache")
     b = bridge(api, agents, paired(settings))
     agents.set("fix-cache", "idle", branch="agent/fix-cache")
-    agents.reports["fix-cache"] = {"last_message": "x" * 5000, "diffstat_vs_base": "2 files changed"}
+    agents.reports["fix-cache"] = {
+        "last_message": "Done the cache fix.\n\n## Report\n- Fixed the stale cache key on logout. More text.\n\nDetails…",
+        "diffstat_vs_base": " 3 files changed, 40 insertions(+), 2 deletions(-)",
+    }
 
     b.tick()
     b.tick()
 
     (message,) = api.sent()
-    assert message.startswith("fix-cache: finished its turn · agent/fix-cache\n2 files changed\n\nxxx")
-    assert message.endswith("…") and len(message) < 1700
+    assert message == "✅ fix-cache: Fixed the stale cache key on logout. More text. · 3 files +40 −2"
+    assert api.thread_of_last() == api.topic_ids["fix-cache"]
     assert api.last_buttons() == ["report:fix-cache", "diff:fix-cache", "screen:fix-cache"]
 
 
-def test_orchestrator_reply_is_posted_in_full(api, agents, settings):
+def test_summary_falls_back_to_the_first_sentence_and_is_capped(api, agents, settings):
+    assert remote.summary("**Bold** start. Second sentence.\nthird") == "Bold start."
+    assert remote.summary("- first item without period\nmore") == "first item without period"
+    long = remote.summary("## Report\n" + "word " * 100)
+    assert len(long) == 200 and long.endswith("…")
+    assert remote._changes("1 file changed, 1 insertion(+)") == "1 file +1"
+    assert remote._changes("") == ""
+
+
+def test_exited_and_closed_agents_get_a_stop_line(api, agents, settings):
+    agents.set("a", "working")
+    agents.set("b", "working")
+    b = bridge(api, agents, paired(settings))
+    agents.set("a", "exited")
+    agents.set("b", "closed")
+    agents.reports["a"] = {"last_message": "It crashed."}
+
+    b.tick()
+
+    assert api.sent() == ["⏹ a exited: It crashed.", "⏹ b tab closed"]
+
+
+def test_short_orchestrator_reply_is_posted_as_is(api, agents, settings):
     agents.set("orchestrator", "idle")
     b = bridge(api, agents, paired(settings))
     agents.set("orchestrator", "working")
     b.tick()
     agents.set("orchestrator", "idle")
-    agents.reports["orchestrator"] = {"last_message": "Plan:\n" + "line\n" * 1200}
+    agents.reports["orchestrator"] = {"last_message": "Plan ready. Go?"}
 
     b.tick()
 
-    sent = api.sent()
-    assert len(sent) == 2 and sent[0].startswith("Plan:") and all(len(s) <= 4096 for s in sent)
+    assert api.sent() == ["Plan ready. Go?"] and "reply_markup" not in api.calls[-1][1]
+    assert "message_thread_id" not in api.calls[-1][1]
+
+
+def test_long_orchestrator_reply_is_cut_and_more_posts_it_in_full(api, agents, settings):
+    agents.set("orchestrator", "idle")
+    b = bridge(api, agents, paired(settings))
+    agents.set("orchestrator", "working")
+    b.tick()
+    full = "Plan:\n" + "- a step of the plan that is fairly long\n" * 60
+    agents.set("orchestrator", "idle")
+    agents.reports["orchestrator"] = {"last_message": full}
+
+    b.tick()
+
+    (short,) = api.sent()
+    assert short.startswith("Plan:") and short.endswith("…") and len(short) <= 500
+    assert short[:-1] == full[: len(short) - 1].rstrip() and full[len(short) - 1] == "\n"  # cut at a line end
+    assert api.last_buttons() == ["more:orchestrator"]
+
+    receive(b, api, callback_update(2, "more:orchestrator"))
+
+    assert api.sent()[1:] == [full.strip()]
+
+
+def test_long_reply_without_line_breaks_is_cut_at_a_sentence(api, agents, settings):
+    agents.set("orchestrator", "working")
+    b = bridge(api, agents, paired(settings))
+    agents.set("orchestrator", "idle")
+    agents.reports["orchestrator"] = {"last_message": "Sentence number one is here. " * 40}
+
+    b.tick()
+
+    (short,) = api.sent()
+    assert len(short) <= 500 and short.endswith("here.…")
 
 
 def test_agent_created_after_start_is_reported_when_done(api, agents, settings):
@@ -315,7 +402,158 @@ def test_agent_created_after_start_is_reported_when_done(api, agents, settings):
 
     b.tick()
 
-    assert [s.split(":")[0] for s in api.sent()] == ["new-one"]
+    assert [s.split(":")[0] for s in api.sent()] == ["✅ new-one"]
+    assert set(api.topic_ids) == {"already-idle", "new-one"}
+
+
+# ---------------------------------------------------------------- topics
+
+
+def test_each_agent_but_the_orchestrator_gets_a_topic_once_and_it_is_stored(api, agents, settings):
+    agents.set("orchestrator", "idle")
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+    b.tick()
+    b.tick()
+
+    assert [(m, p["name"]) for m, p in api.calls if m == "createForumTopic"] == [("createForumTopic", "fix-cache")]
+    assert api.settings_calls == [{"has_topics_enabled": True, "allows_users_to_create_topics": False, "has_topic_sidebar": True}]
+    assert json.loads(settings.read_text())["topics"] == {"fix-cache": api.topic_ids["fix-cache"]}
+    # A restart reuses the stored topic.
+    api.calls.clear()
+    bridge(api, agents, settings)
+    assert [m for m, _ in api.calls if m == "createForumTopic"] == []
+
+
+def test_no_topic_before_pairing(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, settings)
+    b.tick()
+    assert api.topic_ids == {}
+
+
+def test_agents_that_already_ended_get_no_topic_until_a_message_needs_one(api, agents, settings):
+    agents.set("old-fix", "closed")
+    agents.set("gone", "exited")
+    b = bridge(api, agents, paired(settings))
+    b.tick()
+    assert api.topic_ids == {}
+
+    receive(b, api, text_update(1, "/report old-fix"))
+
+    assert api.topic_ids == {}  # asked from the main chat, answered there
+
+
+def test_a_bad_request_other_than_a_deleted_topic_does_not_recreate_the_topic(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+
+    def refuse(method: str, params: dict) -> object:
+        if method == "sendMessage":
+            raise TelegramError(method, "HTTP 400: Bad Request: can't parse entities", 400)
+        return FakeApi.__call__(api, method, params)
+
+    b.api = refuse
+    with pytest.raises(TelegramError, match="parse entities"):
+        b.send("hello", agent="fix-cache")
+    assert [n for m, p in api.calls if m == "createForumTopic" for n in [p["name"]]] == ["fix-cache"]
+
+
+def test_text_in_a_topic_goes_to_that_agent(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+    thread = api.topic_ids["fix-cache"]
+
+    receive(b, api, in_topic(text_update(1, "run the tests too"), thread))
+
+    assert agents.to_agent == [("fix-cache", "run the tests too")] and agents.to_orchestrator == []
+    assert api.reactions() == [(101, "👀")] and api.sent() == []
+
+
+def test_voice_in_a_topic_goes_to_that_agent(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, in_topic(voice_update(1, file_id="AwAD", file_size=12_000, duration=4), api.topic_ids["fix-cache"]))
+
+    assert agents.to_agent == [("fix-cache", "ajoute un export CSV")] and agents.to_orchestrator == []
+    assert api.reactions() == [(101, "👀")]
+
+
+def test_report_diff_screen_without_argument_in_a_topic_mean_that_agent(api, agents, settings):
+    agents.set("fix-cache", "idle", branch="agent/fix-cache")
+    agents.set("other", "idle")
+    agents.reports["fix-cache"] = {"last_message": "Full report text"}
+    b = bridge(api, agents, paired(settings))
+    thread = api.topic_ids["fix-cache"]
+
+    receive(b, api, in_topic(text_update(1, "/report"), thread))
+    assert api.sent()[-1].startswith("fix-cache: finished its turn") and api.sent()[-1].endswith("Full report text")
+    assert api.thread_of_last() == thread
+    receive(b, api, in_topic(text_update(2, "/diff"), thread), in_topic(text_update(3, "/screen"), thread))
+    assert api.sent()[-2:] == ["fix-cache: 2 files changed", "fix-cache screen"]
+    receive(b, api, text_update(4, "/report"))  # main chat: still needs an agent
+    assert api.sent()[-1] == "Usage: /report <agent>" and api.thread_of_last() is None
+
+
+def test_buttons_work_from_inside_a_topic(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+    thread = api.topic_ids["fix-cache"]
+
+    receive(b, api, callback_update(1, "diff:fix-cache", thread=thread))
+
+    assert api.sent() == ["fix-cache: 2 files changed"] and api.thread_of_last() == thread
+
+
+def test_main_chat_and_unknown_topics_still_reach_the_orchestrator(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, text_update(1, "plan something"), in_topic(text_update(2, "from a stray topic"), 424242))
+
+    assert agents.to_orchestrator == ["plan something", "from a stray topic"] and agents.to_agent == []
+
+
+def test_a_deleted_topic_is_recreated_and_the_message_retried(api, agents, settings):
+    agents.set("fix-cache", "working")
+    b = bridge(api, agents, paired(settings))
+    old = api.topic_ids["fix-cache"]
+    del api.live_threads[old]  # the user deleted it in Telegram
+    agents.set("fix-cache", "idle")
+    agents.reports["fix-cache"] = {"last_message": "All done."}
+
+    b.tick()
+
+    new = api.topic_ids["fix-cache"]
+    assert new != old and api.sent() == ["✅ fix-cache: All done."] and api.thread_of_last() == new
+    assert json.loads(settings.read_text())["topics"] == {"fix-cache": new}
+
+
+def test_when_telegram_refuses_topics_everything_stays_in_the_main_chat(api, agents, settings):
+    api.failing.add("setMySettings")
+    agents.set("fix-cache", "working")
+    log: list[str] = []
+    b = bridge(api, agents, paired(settings), log)
+    agents.set("fix-cache", "idle")
+    agents.reports["fix-cache"] = {"last_message": "All done."}
+
+    b.tick()
+    receive(b, api, in_topic(text_update(1, "hello"), 7))
+
+    assert api.topic_ids == {} and api.sent() == ["✅ fix-cache: All done."] and api.thread_of_last() is None
+    assert agents.to_orchestrator == ["hello"] and len([line for line in log if "Topics are not available" in line]) == 1
+
+
+def test_settings_without_topics_load_and_bad_topics_are_refused(settings):
+    settings.write_text(json.dumps({"user_id": ME, "chat_id": ME, "offset": 3}))
+    assert remote.Settings.load(settings).topics == {}
+    settings.write_text(json.dumps({"user_id": ME, "chat_id": ME, "offset": 3, "topics": {"a": "x"}}))
+    with pytest.raises(RuntimeError, match="unexpected values"):
+        remote.Settings.load(settings)
+    settings.write_text(json.dumps({"user_id": ME, "chat_id": ME, "offset": 3, "topics": ["a"]}))
+    with pytest.raises(RuntimeError, match="unexpected values"):
+        remote.Settings.load(settings)
 
 
 def test_warning_is_posted_once(api, agents, settings):
@@ -362,7 +600,7 @@ def test_a_failed_send_is_retried_on_the_next_check(api, agents, settings):
     api.failing.clear()
     b.tick()
 
-    assert [s.split(":")[0] for s in api.sent()] == ["fix-cache"]
+    assert [s.split(":")[0] for s in api.sent()] == ["✅ fix-cache"]
 
 
 def test_a_reply_finished_before_a_new_message_is_still_posted(api, agents, settings):

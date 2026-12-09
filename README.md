@@ -182,9 +182,10 @@ Drive your agents from your phone. A Telegram bot sits in front of an **orchestr
 
 What you can do:
 
-- **Write anything.** The text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies in the chat. A 👀 reaction on your message means it was delivered. The first message starts the orchestrator.
-- **Use commands.** `/status`, `/report <agent>`, `/diff <agent>`, `/screen <agent>` (approvals, dialogs), and `/to <agent> <message>` to talk to one agent directly.
-- **Get notified.** When an agent finishes its turn, the bot posts its report with **Report**, **Diff** and **Screen** buttons. A stalled agent gets one warning.
+- **Write anything.** In the main chat the text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies there. A 👀 reaction on your message means it was delivered. The first message starts the orchestrator. Replies over 500 characters are cut: tap **More** for the rest.
+- **One topic per agent.** Each agent gets its own topic in the bot's chat, created when the bot first sees it. Write or speak in a topic to talk to that agent, and use `/report`, `/diff`, `/screen` there without a name. If Telegram refuses topics, everything stays in the one chat and you use `/to <agent> <message>`.
+- **Use commands.** `/status`, `/report <agent>` (the full report), `/diff <agent>`, `/screen <agent>` (approvals, dialogs), and `/to <agent> <message>` to talk to one agent directly.
+- **Get notified, briefly.** When an agent finishes its turn, its topic gets one line, `✅ name: summary · 3 files +40 −2`, with **Report**, **Diff** and **Screen** buttons for the details. A stalled agent gets one warning line.
 - **Speak.** A voice note is transcribed on your Mac with [whisper.cpp](https://github.com/ggml-org/whisper.cpp): the recording never leaves the machine. The bot reacts 👀 and treats it as typed text. One-time setup:
   ```sh
   brew install whisper-cpp ffmpeg

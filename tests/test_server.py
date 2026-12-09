@@ -12,6 +12,7 @@ from conftest import git, say
 
 from agent_bridge import server, store, tern
 from agent_bridge import transcripts as tr
+from agent_bridge.models import Models
 
 
 def start(repo, **kwargs) -> dict:
@@ -80,6 +81,14 @@ def test_session_rules_override_the_users_defaults_without_touching_the_file(sta
     assert server.get_model_policy()["allowed_models"] == ["other/*"]
     assert server.list_models()["tiers"]["fast"][0]["model"] == "other/big-1"
     assert store.read_config() == {"allowed_models": ["acme/*"], "allow_auto_approve": True}
+
+
+def test_tiers_follow_omps_roles_unless_pinned_here(state, monkeypatch):
+    monkeypatch.setattr(Models, "omp_roles", lambda self: {"fast": "other/big-1:low", "smol": "acme/small-1"})
+    assert server.get_model_policy()["tiers"] == {"fast": "other/big-1:low"}
+    assert server.models.resolve("omp", "auto:fast", None) == ("other/big-1", "low")
+    server.set_model_policy(tiers={"fast": "acme/small-1"})
+    assert server.models.resolve("omp", "auto:fast", None)[0] == "acme/small-1"
 
 
 def test_a_resume_is_checked_against_the_current_policy(state, repo, fake_tern):

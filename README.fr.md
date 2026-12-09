@@ -170,9 +170,10 @@ Pilote tes agents depuis ton téléphone. Un bot Telegram sert d'entrée à un *
 
 Ce que tu peux faire :
 
-- **Écrire n'importe quoi.** Le texte part à l'orchestrateur. Il propose un plan, lance les agents quand tu dis go, et te répond dans la conversation. Une réaction 👀 sur ton message signifie qu'il a été transmis. Ton premier message démarre l'orchestrateur.
-- **Utiliser les commandes.** `/status`, `/report <agent>`, `/diff <agent>`, `/screen <agent>` (validations, boîtes de dialogue), et `/to <agent> <message>` pour parler directement à un agent.
-- **Être prévenu.** Quand un agent finit son tour, le bot envoie son rapport avec les boutons **Report**, **Diff** et **Screen**. Un agent bloqué déclenche un seul avertissement.
+- **Écrire n'importe quoi.** Dans la conversation principale, le texte part à l'orchestrateur. Il propose un plan, lance les agents quand tu dis go, et te répond là. Une réaction 👀 sur ton message signifie qu'il a été transmis. Ton premier message démarre l'orchestrateur. Une réponse de plus de 500 caractères est coupée : appuie sur **More** pour la suite.
+- **Un sujet par agent.** Chaque agent a son propre sujet (topic) dans la conversation du bot, créé dès que le bot le voit. Écris ou parle dans un sujet pour t'adresser à cet agent, et utilise `/report`, `/diff`, `/screen` sans nom. Si Telegram refuse les sujets, tout reste dans la conversation unique et tu passes par `/to <agent> <message>`.
+- **Utiliser les commandes.** `/status`, `/report <agent>` (le rapport complet), `/diff <agent>`, `/screen <agent>` (validations, boîtes de dialogue), et `/to <agent> <message>` pour parler directement à un agent.
+- **Être prévenu, en bref.** Quand un agent finit son tour, son sujet reçoit une ligne, `✅ nom : résumé · 3 files +40 −2`, avec les boutons **Report**, **Diff** et **Screen** pour le détail. Un agent bloqué déclenche une seule ligne d'avertissement.
 - **Parler.** Un message vocal est transcrit sur ton Mac avec [whisper.cpp](https://github.com/ggml-org/whisper.cpp) : l'enregistrement ne quitte jamais la machine. Le bot réagit 👀 et le traite comme un message écrit. Installation, une seule fois :
   ```sh
   brew install whisper-cpp ffmpeg

@@ -10,7 +10,8 @@ How a tier is built (pure functions, see tests/test_catalog.py):
 2. Group by family (the model id without its version numbers and build date, across providers)
    and keep the newest version of each family, preferring an undated id over its dated copies.
 3. Rank the distinct output prices and split them in thirds: fast / balanced / frontier.
-A model pinned to a tier by the policy goes first in that tier.
+A model pinned to a tier goes first in that tier. A pin may end with a thinking level
+("anthropic/claude-sonnet-5-5:medium"), as omp model roles do; without one the tier's level applies.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ class Policy:
     """The user's model rules."""
 
     allowed: tuple[str, ...] = ()  # glob patterns on model keys; empty = every available model
-    pins: dict[str, str] = field(default_factory=dict)  # tier -> model selector
+    pins: dict[str, str] = field(default_factory=dict)  # tier -> model selector, optionally ":<thinking>"
 
     @classmethod
     def from_config(cls, config: dict) -> Policy:
@@ -61,6 +62,12 @@ def model_key(engine: str, model: str) -> str:
 
 def is_allowed(key: str, patterns: tuple[str, ...] | list[str]) -> bool:
     return not patterns or any(fnmatch.fnmatchcase(key.lower(), p.lower()) for p in patterns)
+
+
+def split_level(selector: str) -> tuple[str, str | None]:
+    """("provider/model", "high") for "provider/model:high"; a suffix that is not a thinking level stays in the id."""
+    model, sep, level = selector.rpartition(":")
+    return (model, level) if sep and level in THINKING_ORDER else (selector, None)
 
 
 def version_key(model_id: str) -> tuple[int, ...]:
@@ -127,13 +134,15 @@ def compute_tiers(catalog: list[dict], policy: Policy | None = None, per_tier: i
     tiers = {}
     for tier, candidates in _split_by_price(latest_per_family(priced)).items():
         candidates.sort(key=lambda m: (-output_price(m), m["selector"]))
-        pinned = policy.pins.get(tier)
+        pinned, pinned_level = split_level(policy.pins.get(tier, ""))
         if pinned in by_selector and is_allowed(pinned, policy.allowed):
             candidates = [by_selector[pinned]] + [m for m in candidates if m["selector"] != pinned]
         tiers[tier] = [
             {
                 "model": m["selector"],
-                "thinking": clamp_thinking(TIER_THINKING[tier], m.get("thinking")),
+                "thinking": clamp_thinking(
+                    pinned_level if pinned_level and m["selector"] == pinned else TIER_THINKING[tier], m.get("thinking")
+                ),
                 "usd_per_mtok_in_out": [(m.get("cost") or {}).get("input"), output_price(m)],
             }
             for m in candidates[:per_tier]

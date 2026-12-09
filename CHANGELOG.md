@@ -25,6 +25,10 @@
   finished turns are posted with Report / Diff / Screen buttons, stalls with a Screen button. Long polling (no open
   port), one paired account, one running bot at a time, token kept in the macOS Keychain and out of every error.
 - Telegram: a delivered message, typed or spoken, gets a 👀 reaction instead of a reply.
+- Telegram: one topic per agent in the bot's private chat (falls back to a single chat when Telegram refuses
+  topics). Writing in an agent's topic talks to that agent, and `/report`, `/diff`, `/screen` there need no name.
+  Messages are short: a finished agent is one line (`✅ name: summary · 3 files +40 −2`) with Report / Diff /
+  Screen buttons; an orchestrator reply over 500 characters is cut, with a More button for the rest.
 - The orchestrator writes each agent's task as a brief (goal, context, constraints, done when, verify with,
   out of scope) from the request, the user's answers and the repository, and picks the tier for the difficulty.
 - Voice notes on Telegram: transcribed locally with whisper.cpp (`agent-bridge voice setup` downloads the model,

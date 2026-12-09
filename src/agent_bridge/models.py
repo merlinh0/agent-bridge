@@ -26,29 +26,46 @@ _CLAUDE_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]:-]*")
 
 
 class Models:
-    """The catalog (cached) and the policy: config.json, overridden by rules set during this run."""
+    """The catalog (cached) and the policy: config.json, overridden by rules set during this run.
+
+    A tier nobody pinned here follows the omp model role of the same name (`modelRoles.fast`,
+    `.balanced`, `.frontier`), so the tiers the user sets for omp's subagents also pick the agents' models.
+    """
 
     def __init__(self) -> None:
         self._session_rules: dict = {}
         self._catalog: list[dict] = []
         self._catalog_at = 0.0
+        self._roles: dict[str, str] = {}
+        self._roles_at = 0.0
 
     def rules(self) -> dict:
         """{"allowed_models": [...], "tiers": {...}} in force right now."""
         saved = store.read_config()
+        pinned = self._session_rules.get("tiers", saved.get("tiers", {}))
         return {
             "allowed_models": self._session_rules.get("allowed_models", saved.get("allowed_models", [])),
-            "tiers": self._session_rules.get("tiers", saved.get("tiers", {})),
+            "tiers": {**{t: m for t, m in self.omp_roles().items() if t in cat.TIERS}, **pinned},
         }
+
+    def omp_roles(self) -> dict[str, str]:
+        """omp's model roles (`omp config get modelRoles`); empty when omp cannot tell."""
+        if OMP and (not self._roles_at or time.monotonic() - self._roles_at > CATALOG_TTL):
+            try:
+                value = json.loads(proc.run([OMP, "config", "get", "modelRoles", "--json"], timeout=30)).get("value")
+            except (RuntimeError, ValueError, OSError):
+                value = None  # an older omp, or a broken config: the price-based tiers still work
+            self._roles = {k: v for k, v in value.items() if isinstance(v, str)} if isinstance(value, dict) else {}
+            self._roles_at = time.monotonic()
+        return self._roles
 
     def policy(self) -> cat.Policy:
         return cat.Policy.from_config(self.rules())
 
     def set_rules(self, changes: dict) -> None:
         """Override rules until the server restarts. Rules that could never apply are refused."""
-        cat.Policy.from_config(changes)
         known = {m["selector"] for m in self.catalog()}
-        missing = sorted(set(changes.get("tiers", {}).values()) - known)
+        missing = sorted({cat.split_level(m)[0] for m in changes.get("tiers", {}).values()} - known)
         if missing:
             raise ValueError(f"unknown model(s) {missing} in tiers (see list_models)")
         patterns = changes.get("allowed_models")

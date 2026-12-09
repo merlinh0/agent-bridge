@@ -99,6 +99,13 @@ def test_pin_overrides_tier_head_only_when_allowed():
     assert cat.compute_tiers(CATALOG, blocked)["frontier"][0]["model"] != "anthropic/claude-opus-5-5"
 
 
+def test_a_pin_can_carry_its_own_thinking_level_like_an_omp_role():
+    pinned = cat.Policy(pins={"balanced": "anthropic/claude-opus-5-5:xhigh"})
+    head = cat.compute_tiers(CATALOG, pinned)["balanced"][0]
+    assert (head["model"], head["thinking"]) == ("anthropic/claude-opus-5-5", "xhigh")
+    assert cat.split_level("ollama/qwen3:8b") == ("ollama/qwen3:8b", None)  # a tag, not a level
+
+
 def test_tier_thinking_is_clamped_to_what_the_model_supports():
     tiers = cat.compute_tiers(CATALOG)
     astra = next(r for r in tiers["frontier"] if r["model"] == "openai/gpt-7-astra")
