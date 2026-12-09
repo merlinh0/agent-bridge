@@ -188,10 +188,14 @@ What you can do:
 
 Security:
 
-- The bot uses long polling, so nothing on your machine listens on the network.
-- Messages from any other account and from group chats are ignored.
-- After 5 wrong pairing codes, pairing closes.
-- The token never appears in logs or errors.
+- **The paired account drives your agents.** Agents run commands on your Mac as their approval settings allow. The orchestrator itself is locked down:
+  - read-only built-in tools only: no shell, no file edits;
+  - no MCP server other than agent-bridge;
+  - `press_keys` and `stop_agent` denied, so a phone message can't approve an agent's prompt or delete its work. Do those at the Mac.
+- **Nothing listens on the network.** The bot uses long polling.
+- **Only the paired account counts.** Messages from any other account and from group chats are ignored. Pairing closes after 5 wrong codes.
+- **One bot at a time.** `--unpair` refuses to run while the bot is running.
+- **The token stays secret.** Its format is checked before use, and it never appears in logs or errors.
 - `auto_approve` keeps its terminal-only switch.
 - Only text messages are supported for now.
 
@@ -204,6 +208,7 @@ Security:
 | `AGENT_BRIDGE_TERN_SESSION` | `agents` |
 | `AGENT_BRIDGE_TERN` / `AGENT_BRIDGE_OMP` / `AGENT_BRIDGE_CLAUDE` / `AGENT_BRIDGE_OVNFS` | auto-detected |
 | `AGENT_BRIDGE_OMP_SESSIONS` | `~/.omp/agent/sessions` |
+| `AGENT_BRIDGE_TELEGRAM_TOKEN` | read from the macOS Keychain (`agent-bridge-telegram`) |
 
 ## FAQ
 

@@ -22,6 +22,7 @@ CONFIG = STATE / "config.json"
 # Agent names become file names, directory names and git branch names.
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _MAX_NAME = 48
+RESERVED = frozenset({"orchestrator"})  # the Telegram front end's session; no agent may take its name
 
 
 def ensure_dirs() -> None:
@@ -62,7 +63,7 @@ def task_file(name: str) -> Path:
 
 def unique_name(base: str) -> str:
     name, n = base, 2
-    while task_file(name).exists():
+    while name in RESERVED or task_file(name).exists():
         name, n = f"{base[: _MAX_NAME - 4]}-{n}", n + 1
     return name
 

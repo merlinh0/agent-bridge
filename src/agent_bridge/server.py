@@ -69,6 +69,11 @@ sent back to them as plain text.
 """
 
 
+# Text from a phone reaches the orchestrator, so its session gets read-only built-in tools (no shell, no
+# edits) and no MCP server but agent-bridge; orchestrator.py also denies press_keys and stop_agent.
+ORCHESTRATOR_OMP_FLAGS = ["--tools", "read,grep,glob", "--only-mcp", "agent-bridge", "--approval-mode", "write"]
+
+
 def _rules(t: dict) -> str:
     return ORCHESTRATOR_RULES if t.get("role") == "orchestrator" else AGENT_RULES
 
@@ -118,6 +123,8 @@ def _agent_argv(t: dict, message: str | None, resume: bool) -> list[str]:
             argv += ["--session-dir", t["session_dir"]]
         if not t.get("adopted"):
             argv += ["--append-system-prompt", _rules(t)]
+        if t.get("role") == "orchestrator":
+            argv += ORCHESTRATOR_OMP_FLAGS
         if resume:
             argv += ["--resume", t["session_file"]] if t.get("session_file") else ["--continue"]
         if t.get("model"):

@@ -12,6 +12,7 @@ terminal. Messages from anyone else, and from group chats, are ignored.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 from collections.abc import Callable
@@ -144,14 +145,25 @@ class Bridge:
             except TelegramError as e:
                 if e.status in FATAL_STATUSES:
                     raise
-                self.log(f"{e}; retrying in {RETRY_SECONDS}s")
-                time.sleep(RETRY_SECONDS)
+                self._pause(str(e))
+            except (RuntimeError, ValueError, OSError) as e:
+                # Tern restarting or an unreadable agent record must not take the phone's only link down.
+                self._pause(f"checking the agents failed: {e}")
+
+    def _pause(self, why: str) -> None:
+        self.log(f"{why}; retrying in {RETRY_SECONDS}s")
+        time.sleep(RETRY_SECONDS)
 
     def poll(self, timeout: int = POLL_SECONDS) -> None:
         updates = self.api(
             "getUpdates", {"offset": self.settings.offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]}
         )
-        for update in updates if isinstance(updates, list) else []:
+        if not isinstance(updates, list) or not updates:
+            return
+        # Post what finished before acting on new messages: a message to the orchestrator would make it
+        # busy again and hide the reply it just finished.
+        self.tick()
+        for update in updates:
             # Acknowledge first: an update that makes a handler fail is not replayed forever,
             # and a command that acts (a message to an agent) is never run twice.
             self.settings.offset = update["update_id"] + 1
@@ -176,7 +188,10 @@ class Bridge:
             self.log(f"Ignored a message from Telegram user {sender}: not the paired account.")
             return
         if callback:
-            self.api("answerCallbackQuery", {"callback_query_id": callback["id"]})
+            try:
+                self.api("answerCallbackQuery", {"callback_query_id": callback["id"]})
+            except TelegramError as e:  # too old after a restart: the button press itself still counts
+                self.log(f"Could not acknowledge a button press ({e}); running it anyway.")
             action, _, name = str(callback.get("data", "")).partition(":")
             self._run(action, name)
         elif isinstance(text := message.get("text"), str):
@@ -192,7 +207,7 @@ class Bridge:
             self.log("A pairing message arrived but no code is valid; restart `agent-bridge telegram` for a new one.")
             return
         attempt = (text or "").strip()
-        if not (attempt.isdigit() and len(attempt) == len(code)):
+        if not re.fullmatch(r"[0-9]{6}", attempt):
             # /start, /status and the like are not guesses: explain instead of spending an attempt.
             self.api("sendMessage", {"chat_id": chat_id, "text": NOT_PAIRED})
             return
@@ -248,18 +263,21 @@ class Bridge:
     # ------------------------------------------------------------ outgoing
 
     def tick(self) -> None:
-        """Post what changed since the last check: finished turns and new warnings."""
+        """Post what changed since the last check: finished turns and new warnings.
+
+        A change is recorded only once its message is sent, so a failed send is retried on the next check.
+        """
         for status in self.backend.statuses():
             name, state = status["name"], status["state"]
             # An agent unknown at start-up was created since: it counts as busy until seen finished.
             before = self.seen.get(name, "starting")
-            self.seen[name] = state
             if before in BUSY and state not in BUSY:
                 self._finished(name, state)
+            self.seen[name] = state
             if warning := status.get("warning"):
                 if name not in self.warned:
-                    self.warned.add(name)
                     self.send(f"⚠ {name}: {warning}", buttons=_buttons(name, ("screen",)))
+                    self.warned.add(name)
             else:
                 self.warned.discard(name)
 

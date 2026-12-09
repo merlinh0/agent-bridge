@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_bridge import remote
 from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
 
@@ -18,8 +19,11 @@ class FakeApi:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
         self.updates: list[dict] = []
+        self.failing: set[str] = set()  # methods that raise like a Telegram outage
 
     def __call__(self, method: str, params: dict) -> object:
+        if method in self.failing:
+            raise TelegramError(method, "HTTP 502: Bad Gateway", 502)
         self.calls.append((method, params))
         if method == "getUpdates":
             pending, self.updates = [u for u in self.updates if u["update_id"] >= params["offset"]], []
@@ -267,3 +271,85 @@ def test_invalid_token_stops_the_loop(api, agents, settings):
 
     with pytest.raises(TelegramError, match="401"):
         b.run_forever()
+
+
+# ---------------------------------------------------------------- failures found in review
+
+
+def test_non_ascii_digits_do_not_crash_pairing(api, agents, settings):
+    b = bridge(api, agents, settings)
+
+    receive(b, api, text_update(1, "١٢٣٤٥٦"))
+
+    assert api.sent() == [NOT_PAIRED] and b.pairing_failures == 0
+
+
+def test_a_failed_send_is_retried_on_the_next_check(api, agents, settings):
+    agents.set("fix-cache", "working")
+    b = bridge(api, agents, paired(settings))
+    agents.set("fix-cache", "idle")
+    api.failing.add("sendMessage")
+
+    with pytest.raises(TelegramError):
+        b.tick()
+    api.failing.clear()
+    b.tick()
+
+    assert [s.split(":")[0] for s in api.sent()] == ["fix-cache"]
+
+
+def test_a_reply_finished_before_a_new_message_is_still_posted(api, agents, settings):
+    agents.set("orchestrator", "working")
+    b = bridge(api, agents, paired(settings))
+    agents.set("orchestrator", "idle")
+    agents.reports["orchestrator"] = {"last_message": "Plan ready. Go?"}
+
+    def busy_again(text: str) -> str:
+        agents.set("orchestrator", "working")
+        return "typed into live session"
+
+    b.backend = dataclasses.replace(b.backend, message_orchestrator=busy_again)
+    receive(b, api, text_update(1, "go"))
+
+    assert api.sent() == ["Plan ready. Go?", "✓ typed into live session"]
+
+
+def test_button_still_runs_when_telegram_refuses_the_acknowledgement(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    b = bridge(api, agents, paired(settings))
+    api.failing.add("answerCallbackQuery")
+    press = {
+        "update_id": 1,
+        "callback_query": {
+            "id": "old",
+            "from": {"id": ME},
+            "data": "diff:fix-cache",
+            "message": {"chat": {"id": ME, "type": "private"}},
+        },
+    }
+
+    receive(b, api, press)
+
+    assert api.sent() == ["fix-cache: 2 files changed"]
+
+
+def test_loop_survives_an_agent_check_failure(api, agents, settings, monkeypatch):
+    log: list[str] = []
+    b = Bridge(api, agents.backend(), paired(settings), log.append)
+    calls = iter([[]])  # start() succeeds, then Tern is gone
+
+    def statuses() -> list[dict]:
+        for value in calls:
+            return value
+        raise RuntimeError("tern: connection refused")
+
+    b.backend = dataclasses.replace(b.backend, statuses=statuses)
+
+    def stop(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(remote.time, "sleep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        b.run_forever()
+
+    assert any("checking the agents failed: tern: connection refused" in line for line in log)

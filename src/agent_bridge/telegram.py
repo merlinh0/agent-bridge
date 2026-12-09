@@ -6,7 +6,9 @@ errors or logs: the request URL, which contains it, is never formatted into a me
 
 from __future__ import annotations
 
+import http.client
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -19,6 +21,7 @@ MAX_TEXT = 4096  # Telegram's limit for one message
 HTTP_TIMEOUT = 30
 
 Transport = Callable[[str, dict], object]  # (method, params) -> the "result" field
+TOKEN_SHAPE = re.compile(r"[0-9]{5,}:[A-Za-z0-9_-]{30,}")  # what @BotFather issues
 
 
 class TelegramError(RuntimeError):
@@ -28,23 +31,26 @@ class TelegramError(RuntimeError):
 
 
 def read_token(env: Mapping[str, str]) -> str:
-    if token := env.get("AGENT_BRIDGE_TELEGRAM_TOKEN", "").strip():
-        return token
+    """The bot token, checked for shape: a mis-pasted token would otherwise surface in an HTTP library error."""
     store_it = f'  security add-generic-password -U -a "$USER" -s {KEYCHAIN_SERVICE} -w'
-    if sys.platform == "darwin":
+    token = env.get("AGENT_BRIDGE_TELEGRAM_TOKEN", "").strip()
+    if not token and sys.platform == "darwin":
         found = subprocess.run(
             ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"], capture_output=True, text=True, check=False
         )
-        if found.returncode == 0 and found.stdout.strip():
-            return found.stdout.strip()
-        if found.returncode == 0:
+        if found.returncode == 0 and not found.stdout.strip():
             raise RuntimeError(
                 f"the Keychain item {KEYCHAIN_SERVICE} exists but is empty. Store the token again with\n{store_it}"
             )
-    raise RuntimeError(
-        f"no Telegram bot token. Create a bot with @BotFather, then store its token with\n{store_it}\n"
-        "(or set AGENT_BRIDGE_TELEGRAM_TOKEN)"
-    )
+        token = found.stdout.strip() if found.returncode == 0 else ""
+    if not token:
+        raise RuntimeError(
+            f"no Telegram bot token. Create a bot with @BotFather, then store its token with\n{store_it}\n"
+            "(or set AGENT_BRIDGE_TELEGRAM_TOKEN)"
+        )
+    if not TOKEN_SHAPE.fullmatch(token):
+        raise RuntimeError(f"the stored Telegram token does not look like one from @BotFather. Store it again with\n{store_it}")
+    return token
 
 
 def http_transport(token: str) -> Transport:
@@ -61,6 +67,9 @@ def http_transport(token: str) -> Transport:
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             reason = e.reason if isinstance(e, urllib.error.URLError) else e
             raise TelegramError(method, f"{type(reason).__name__}: {reason}") from None
+        except (http.client.HTTPException, ValueError) as e:
+            # Only the type: some of these (InvalidURL) quote the request URL, which holds the token.
+            raise TelegramError(method, f"{type(e).__name__} (connection dropped or unreadable response)") from None
         if not isinstance(data, dict) or not data.get("ok"):
             raise TelegramError(method, _description(json.dumps(data).encode()))
         return data["result"]

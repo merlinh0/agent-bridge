@@ -1,4 +1,4 @@
-"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | auto-approve | notify`."""
+"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | auto-approve | notify | telegram`."""
 
 from __future__ import annotations
 
@@ -239,19 +239,40 @@ def cmd_telegram(args: argparse.Namespace) -> None:
     """Run the Telegram bot in the foreground: messages go to the orchestrator, agents report back."""
     from . import remote, telegram
 
-    settings = store.STATE / "telegram.json"
+    settings, lock = store.STATE / "telegram.json", store.STATE / "telegram.pid"
+    running = _live_pid(lock)
     if args.unpair:
+        if running:
+            # The running bot keeps the paired account in memory and would write it back.
+            raise RuntimeError(f"the bot is running (pid {running}); stop it with Ctrl-C in its tab, then unpair")
         settings.unlink(missing_ok=True)
         print("Unpaired. The next `agent-bridge telegram` prints a new pairing code.")
         return
+    if running:
+        raise RuntimeError(f"the bot is already running (pid {running}); Telegram allows one poller per bot")
     store.ensure_dirs()
     api = telegram.http_transport(telegram.read_token(os.environ))
     bot = api("getMe", {})
     print(f"Telegram bot @{bot['username']} (https://t.me/{bot['username']})")
+    lock.write_text(str(os.getpid()), encoding="utf-8")
     try:
         remote.Bridge(api, remote.live_backend(server_command()), settings, lambda line: print(line, flush=True)).run_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _live_pid(lock: Path) -> int | None:
+    """The pid recorded in `lock` if that process still runs."""
+    try:
+        pid = int(lock.read_text(encoding="utf-8"))
+        os.kill(pid, 0)
+    except (FileNotFoundError, ValueError, ProcessLookupError):
+        return None
+    except PermissionError:
+        pass  # alive, owned by someone else
+    return pid
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -176,10 +176,14 @@ Ce que tu peux faire :
 
 Sécurité :
 
-- Le bot fonctionne en long polling : rien n'écoute sur le réseau de ta machine.
-- Les messages des autres comptes et des groupes sont ignorés.
-- Après 5 codes faux, l'appairage se ferme.
-- Le token n'apparaît jamais dans les journaux ni dans les erreurs.
+- **Le compte appairé pilote tes agents.** Les agents exécutent des commandes sur ton Mac selon leurs réglages de validation. L'orchestrateur, lui, est verrouillé :
+  - outils en lecture seule : pas de shell, pas de modification de fichiers ;
+  - aucun serveur MCP à part agent-bridge ;
+  - `press_keys` et `stop_agent` interdits : un message du téléphone ne peut ni valider une demande d'un agent ni supprimer son travail. Ça se fait devant le Mac.
+- **Rien n'écoute sur le réseau.** Le bot fonctionne en long polling.
+- **Seul le compte appairé compte.** Les messages des autres comptes et des groupes sont ignorés. L'appairage se ferme après 5 codes faux.
+- **Un seul bot à la fois.** `--unpair` refuse de s'exécuter pendant qu'il tourne.
+- **Le token reste secret.** Son format est vérifié avant usage, et il n'apparaît jamais dans les journaux ni dans les erreurs.
 - `auto_approve` ne s'active toujours que depuis le terminal.
 - Seuls les messages texte sont pris en charge pour l'instant.
 
