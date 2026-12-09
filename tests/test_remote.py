@@ -780,7 +780,12 @@ def check(name: str, state: str = "success") -> dict:
 
 
 def review_comment(
-    comment_id: int, path: str | None = "src/app.py", line: int | None = 12, body: str = "Stale cache key."
+    comment_id: int,
+    path: str | None = "src/app.py",
+    line: int | None = 12,
+    body: str = "Stale cache key.",
+    reviewer: str = "Bugbot",
+    severity: str | None = None,
 ) -> dict:
     return {
         "id": comment_id,
@@ -788,6 +793,8 @@ def review_comment(
         "line": line,
         "body": body,
         "url": f"https://github.com/acme/app/pull/123#r{comment_id}",
+        "reviewer": reviewer,
+        "severity": severity,
     }
 
 
@@ -1122,7 +1129,7 @@ def test_fix_hands_the_agent_bugbots_comments_as_findings_to_weigh(api, agents, 
     assert json.loads(settings.read_text())["prs"]["fix-cache"]["sent"] == [1, 2]
 
     receive(b, api, callback_update(2, "fix:fix-cache", thread=thread))  # nothing new to hand over
-    assert len(agents.to_agent) == 1 and api.sent()[-1] == "fix-cache: every Bugbot comment was already sent to it."
+    assert len(agents.to_agent) == 1 and api.sent()[-1] == "fix-cache: every review comment was already sent to it."
 
     agents.prs["fix-cache"] = pull_request(comments=[review_comment(1), review_comment(2), review_comment(3, body="Third.")])
     minute(b, clock)
@@ -1149,7 +1156,7 @@ def test_fix_hands_over_at_most_twelve_comments_cut_to_a_sensible_length(api, ag
     assert all(len(finding) < 1100 for finding in message.split("\n\n")[1:])
     assert (
         api.reactions() == []
-        and api.sent()[-1] == "fix-cache: 3 more Bugbot comments waiting: tap Fix again once it has finished."
+        and api.sent()[-1] == "fix-cache: 3 more review comments waiting: tap Fix again once it has finished."
     )
 
     receive(b, api, callback_update(2, "fix:fix-cache", thread=thread))
@@ -1232,7 +1239,7 @@ def test_comments_handed_to_the_agent_are_never_handed_over_twice_however_many_t
     handed = [int(n) for _, text in agents.to_agent for n in re.findall(r"Finding (\d+)\.", text)]
     assert sorted(handed) == list(range(1, 231))  # each exactly once: no window of 200 let the first ones come round again
     receive(b, api, callback_update(21, "fix:fix-cache", thread=thread))
-    assert len(agents.to_agent) == 20 and api.sent()[-1] == "fix-cache: every Bugbot comment was already sent to it."
+    assert len(agents.to_agent) == 20 and api.sent()[-1] == "fix-cache: every review comment was already sent to it."
 
 
 def test_what_was_handed_over_is_forgotten_with_the_comment_that_went_away(api, agents, settings):
@@ -1525,3 +1532,19 @@ def test_a_screenshot_is_read_no_further_than_a_photo_may_be_and_only_if_it_is_a
         assert [remote._read_image(directory, name) for name in ("folder.png", "link.png", "missing.png")] == [None] * 3
     finally:
         os.close(directory)
+
+
+def test_naboos_ai_review_is_followed_like_bugbot_and_its_severity_reaches_the_agent(api, agents, settings):
+    clock = Clock()
+    b = shipped_bridge(api, agents, settings, clock)
+    body = '<!-- ai-review: {"title":"Secondary reads","severity":"warning","category":"bug"} -->\n### Secondary reads\n\nReads go to a replica.'
+    agents.prs["fix-cache"] = pull_request(comments=[review_comment(1, body=body, reviewer="AI Review", severity="warning")])
+    b.tick()
+    thread = api.topic_ids["fix-cache"]
+    assert api.sent()[-1] == "🐛 AI Review: 1 new comment"
+
+    receive(b, api, callback_update(1, "fix:fix-cache", thread=thread))
+
+    ((_, message),) = agents.to_agent
+    assert message.startswith("AI Review reviewed your pull request #123")
+    assert "1. src/app.py:12 [warning]\n   ### Secondary reads" in message and "ai-review:" not in message

@@ -23,7 +23,12 @@ BUSY = ("starting", "working")
 
 GH = proc.find_executable("gh", os.environ.get("AGENT_BRIDGE_GH"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh")
 GH_TIMEOUT = 20  # seconds per gh call: the Telegram bot polls between calls, so a stuck network must not freeze it
-BUGBOT = "cursor[bot]"  # the author of Cursor Bugbot's inline review comments
+# Bots whose inline review comments the bot follows, by author → the name shown on the phone. A repository
+# uses one or the other (Cursor Bugbot, or Naboo's AI Review where it replaces Bugbot); config.json
+# `review_bots` (login → name) replaces this list.
+REVIEW_BOTS = {"cursor[bot]": "Bugbot", "naboo-ai-reviews[bot]": "AI Review"}
+# Naboo's AI Review opens each comment with <!-- ai-review: {"title", "severity", "category"} -->.
+_AI_REVIEW_META = re.compile(r"<!--\s*ai-review:\s*(\{.*?\})\s*-->", re.DOTALL)
 PREVIEW_AUTHOR = "github-actions[bot]"
 PREVIEW_MARKER = "<!-- vercel-preview-url -->"  # starts the comment where the preview deployment's URL is kept up to date
 
@@ -188,7 +193,7 @@ def pr_status(t: dict) -> dict | None:
     {"number", "url", "state": open | merged | closed, "draft",
      "checks": [{"name", "state": pending | success | failure, "url"}],
      "preview": the preview deployment's https URL, or None,
-     "comments": [{"id", "path", "line", "body", "url"}]}  Cursor Bugbot's inline review comments
+     "comments": [{"id", "path", "line", "body", "url", "reviewer", "severity"}]}  AI reviewers' inline comments
     The newest pull request of the branch in this repository: a fork's pull request from a branch of the same name
     is not the agent's, and one that closed before the agent was last asked to ship belongs to an earlier life of the
     branch name (None: the agent has not opened its pull request yet).
@@ -215,7 +220,7 @@ def pr_status(t: dict) -> dict | None:
             "comments": [],
         }
         if pr["state"] == "open":
-            pr["comments"] = _bugbot(_gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/comments?per_page=100"))
+            pr["comments"] = _reviews(_gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/comments?per_page=100"))
             pr["preview"] = _preview(_gh_list(cwd, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/comments?per_page=100"))
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise RuntimeError(f"unexpected answer from gh ({type(e).__name__}: {e})") from e
@@ -247,18 +252,43 @@ def _checks(rollup: list[dict]) -> list[dict]:
     return checks
 
 
-def _bugbot(comments: list[dict]) -> list[dict]:
-    return [
-        {
-            "id": c["id"],
-            "path": c.get("path"),
-            "line": c.get("line") or c.get("original_line"),
-            "body": c.get("body") or "",
-            "url": c.get("html_url"),
-        }
-        for c in comments
-        if (c.get("user") or {}).get("login") == BUGBOT
-    ]
+def review_bots() -> dict[str, str]:
+    """Review bot login → its name: config.json `review_bots` when set, else REVIEW_BOTS."""
+    configured = store.read_config().get("review_bots")
+    if configured is None:
+        return REVIEW_BOTS
+    if not isinstance(configured, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in configured.items()):
+        raise RuntimeError('config.json review_bots must map a GitHub login to a name, e.g. {"cursor[bot]": "Bugbot"}')
+    return configured
+
+
+def _reviews(comments: list[dict]) -> list[dict]:
+    bots = review_bots()
+    found = []
+    for c in comments:
+        reviewer = bots.get((c.get("user") or {}).get("login") or "")
+        if reviewer is None:
+            continue
+        body = c.get("body") or ""
+        severity = None
+        if meta := _AI_REVIEW_META.search(body):
+            try:
+                value = json.loads(meta.group(1)).get("severity")
+            except (ValueError, AttributeError):
+                value = None
+            severity = value if value in ("critical", "warning", "suggestion") else None
+        found.append(
+            {
+                "id": c["id"],
+                "path": c.get("path"),
+                "line": c.get("line") or c.get("original_line"),
+                "body": body,
+                "url": c.get("html_url"),
+                "reviewer": reviewer,
+                "severity": severity,
+            }
+        )
+    return found
 
 
 def _preview(comments: list[dict]) -> str | None:

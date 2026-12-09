@@ -145,6 +145,8 @@ def test_an_open_pull_request_reports_its_checks_bugbots_comments_and_the_previe
         {"__typename": "StatusContext", "context": "ok", "state": "SUCCESS", "targetUrl": "https://ok"},
     ]
     bugbot = {"login": "cursor[bot]"}
+    # Naboo's AI Review, as it comments on naboo-team/naboo (PR #28226).
+    AI_REVIEW_BODY = '<!-- ai-review: {"title":"Wrong read","severity":"warning","category":"bug"} -->\n### Wrong read'
     review_pages = [
         [
             {
@@ -174,7 +176,15 @@ def test_an_open_pull_request_reports_its_checks_bugbots_comments_and_the_previe
                 "original_line": 40,
                 "body": "Bug B",
                 "html_url": "https://x/13",
-            }
+            },
+            {
+                "id": 14,
+                "user": {"login": "naboo-ai-reviews[bot]"},
+                "path": "src/c.py",
+                "line": 5,
+                "body": AI_REVIEW_BODY,
+                "html_url": "https://x/14",
+            },
         ],
     ]
     issue_comments = [
@@ -205,8 +215,34 @@ def test_an_open_pull_request_reports_its_checks_bugbots_comments_and_the_previe
         ],
         "preview": "https://app-git-agent-fix-acme.vercel.app",
         "comments": [
-            {"id": 11, "path": "src/a.py", "line": 12, "body": "Bug A", "url": "https://x/11"},
-            {"id": 13, "path": "src/b.py", "line": 40, "body": "Bug B", "url": "https://x/13"},  # outdated: its original line
+            {
+                "id": 11,
+                "path": "src/a.py",
+                "line": 12,
+                "body": "Bug A",
+                "url": "https://x/11",
+                "reviewer": "Bugbot",
+                "severity": None,
+            },
+            # outdated: its original line
+            {
+                "id": 13,
+                "path": "src/b.py",
+                "line": 40,
+                "body": "Bug B",
+                "url": "https://x/13",
+                "reviewer": "Bugbot",
+                "severity": None,
+            },
+            {
+                "id": 14,
+                "path": "src/c.py",
+                "line": 5,
+                "body": AI_REVIEW_BODY,
+                "url": "https://x/14",
+                "reviewer": "AI Review",
+                "severity": "warning",
+            },
         ],
     }
     # Both lists come through gh's own {owner}/{repo}, from the agent's checkout, all pages.

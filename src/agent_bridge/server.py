@@ -616,7 +616,7 @@ def ship_agent(name: str) -> dict:
     Call it only when the user asks to ship or to open the PR, never on your own initiative: you have no other
     reason to make an agent push.
     The agent ends its turn with the pull request's URL as the first line of its Report. The Telegram bot,
-    when it runs, then follows the pull request: CI, preview, Cursor Bugbot's comments, merge.
+    when it runs, then follows the pull request: CI, preview, AI review comments (Bugbot, AI Review), merge.
     Refused while the agent is working, for an agent with no git branch of its own, and for the
     repository's main branch (an agent started with isolate=False, or an adopted session, may be on it).
     """

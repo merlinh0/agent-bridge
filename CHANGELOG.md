@@ -45,7 +45,7 @@
 - Telegram follows a shipped agent's pull request, reading the newest one of its branch in the repository (not a
   fork's, not one closed before the last shipping) with `gh`: one agent per check, once a minute each, every five
   minutes while `gh` keeps failing. It posts one line in the agent's topic per change: opened (PR and Preview
-  buttons), preview ready, CI green or red (Fix CI), new Cursor Bugbot comments (Fix), merged or closed. Fix and Fix
+  buttons), preview ready, CI green or red (Fix CI), new comments from Cursor Bugbot or Naboo's AI Review (Fix), merged or closed. Fix and Fix
   CI type the findings into the agent's session as review findings to weigh, with a request to fix what is real and
   push to the same branch. What was announced is kept in `telegram.json`, so a restart does not repeat it.
 - Screenshots for front-end work: each agent saves PNGs of the views it changed, at desktop and mobile width, in

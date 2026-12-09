@@ -191,7 +191,7 @@ What you can do:
 - **Follow the pull request.** For a shipped agent the bot reads the newest pull request of its branch in your repository (a fork's, or one that closed before you last shipped the agent, is ignored): at most once a minute, one agent per check so that it keeps listening to you, and every 5 minutes while `gh` keeps failing. It posts one line in the topic only when something changes:
   - `🔗 name: PR #123 (draft)` with **PR** and **Preview** buttons. The preview URL comes from the `<!-- vercel-preview-url -->` comment that `github-actions[bot]` keeps up to date; if it appears later, a `👀 Preview ready` line brings the button;
   - `✅ CI green`, or `❌ CI: lint, tests` with a **Fix CI** button, once every check has finished;
-  - `🐛 Bugbot: 2 new comments` with a **Fix** button, for the inline comments of Cursor Bugbot (`cursor[bot]`), each counted once;
+  - `🐛 Bugbot: 2 new comments` with a **Fix** button, for the inline comments of an AI reviewer, each counted once: Cursor Bugbot (`cursor[bot]`) or Naboo's AI Review (`naboo-ai-reviews[bot]`, its severity passed on to the agent). Other reviewers: set `review_bots` (GitHub login → name) in `~/.agent-bridge/config.json`;
   - one line when the PR is merged or closed, and then the bot stops watching it. Shipping the agent again starts a new look.
 
   **Fix** and **Fix CI** type the findings into the agent's session (file, line and comment; failed checks and their links), framed as review findings to weigh and not as orders, and ask it to fix what is real, push to the same branch and report. 👀 on the line means it was delivered. What was already announced is kept in `~/.agent-bridge/telegram.json`, so a restart does not repeat it.
