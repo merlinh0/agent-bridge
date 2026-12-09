@@ -35,6 +35,9 @@ class FakeApi:
     def sent(self) -> list[str]:
         return [p["text"] for m, p in self.calls if m == "sendMessage"]
 
+    def reactions(self) -> list[tuple[int, str]]:
+        return [(p["message_id"], p["reaction"][0]["emoji"]) for m, p in self.calls if m == "setMessageReaction"]
+
     def last_buttons(self) -> list[str]:
         markup = next(p for m, p in reversed(self.calls) if m == "sendMessage")["reply_markup"]
         return [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
@@ -77,7 +80,11 @@ class FakeAgents:
 
 
 def text_update(update_id: int, text: str, sender: int = ME, chat_type: str = "private") -> dict:
-    return {"update_id": update_id, "message": {"from": {"id": sender}, "chat": {"id": sender, "type": chat_type}, "text": text}}
+    chat = {"id": sender, "type": chat_type}
+    return {
+        "update_id": update_id,
+        "message": {"message_id": 100 + update_id, "from": {"id": sender}, "chat": chat, "text": text},
+    }
 
 
 @pytest.fixture
@@ -162,13 +169,22 @@ def test_offset_is_saved_before_handling_so_a_failing_update_is_not_replayed(api
 # ---------------------------------------------------------------- commands
 
 
-def test_plain_text_goes_to_the_orchestrator(api, agents, settings):
+def test_plain_text_goes_to_the_orchestrator_and_is_acknowledged_with_a_reaction(api, agents, settings):
     b = bridge(api, agents, paired(settings))
 
     receive(b, api, text_update(1, "Add CSV export to the reports page"))
 
     assert agents.to_orchestrator == ["Add CSV export to the reports page"]
-    assert api.sent() == ["✓ typed into live session"]
+    assert api.reactions() == [(101, "👀")] and api.sent() == []
+
+
+def test_without_reactions_the_delivery_is_confirmed_in_text(api, agents, settings):
+    api.failing.add("setMessageReaction")
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, text_update(1, "Add CSV export"))
+
+    assert agents.to_orchestrator == ["Add CSV export"] and api.sent() == ["✓ typed into live session"]
 
 
 def test_to_messages_one_agent(api, agents, settings):
@@ -177,7 +193,7 @@ def test_to_messages_one_agent(api, agents, settings):
     receive(b, api, text_update(1, "/to fix-cache use the existing helper"), text_update(2, "/to fix-cache"))
 
     assert agents.to_agent == [("fix-cache", "use the existing helper")]
-    assert api.sent() == ["✓ fix-cache: typed into live session", "⚠ Usage: /to <agent> <message>"]
+    assert api.reactions() == [(101, "👀")] and api.sent() == ["⚠ Usage: /to <agent> <message>"]
 
 
 def test_status_and_errors_are_readable(api, agents, settings):
@@ -213,7 +229,8 @@ def test_buttons_run_the_matching_command(api, agents, settings):
 
 
 def voice_update(update_id: int, **voice: object) -> dict:
-    return {"update_id": update_id, "message": {"from": {"id": ME}, "chat": {"id": ME, "type": "private"}, "voice": voice}}
+    message = {"message_id": 100 + update_id, "from": {"id": ME}, "chat": {"id": ME, "type": "private"}, "voice": voice}
+    return {"update_id": update_id, "message": message}
 
 
 def test_a_voice_note_is_transcribed_echoed_and_sent_to_the_orchestrator(api, agents, settings):
@@ -223,7 +240,15 @@ def test_a_voice_note_is_transcribed_echoed_and_sent_to_the_orchestrator(api, ag
 
     assert ("getFile", {"file_id": "AwAD"}) in api.calls
     assert agents.downloaded == ["voice/AwAD.oga"]
-    assert api.sent() == ["🎙 ajoute un export CSV", "✓ typed into live session"]
+    assert api.sent() == ["🎙 ajoute un export CSV"] and api.reactions() == [(101, "👀")]
+    assert (
+        "sendMessage",
+        {
+            "chat_id": ME,
+            "text": "🎙 ajoute un export CSV",
+            "reply_parameters": {"message_id": 101, "allow_sending_without_reply": True},
+        },
+    ) in api.calls
     assert agents.to_orchestrator == ["ajoute un export CSV"]
 
 
@@ -361,7 +386,7 @@ def test_a_reply_finished_before_a_new_message_is_still_posted(api, agents, sett
     b.backend = dataclasses.replace(b.backend, message_orchestrator=busy_again)
     receive(b, api, text_update(1, "go"))
 
-    assert api.sent() == ["Plan ready. Go?", "✓ typed into live session"]
+    assert api.sent() == ["Plan ready. Go?"] and api.reactions() == [(101, "👀")]
 
 
 def test_button_still_runs_when_telegram_refuses_the_acknowledgement(api, agents, settings):

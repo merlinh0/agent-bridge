@@ -31,6 +31,7 @@ PAIRING_SECONDS = 600
 PAIRING_ATTEMPTS = 5
 REPORT_EXCERPT = 1500
 MAX_VOICE_SECONDS = MAX_SECONDS  # longer notes are refused before download: transcription blocks the poll loop
+DELIVERED = "👀"  # reaction on a message the orchestrator or an agent received; its reply follows
 ORCHESTRATOR = "orchestrator"
 FATAL_STATUSES = (401, 404)  # the token is wrong or revoked: retrying cannot help
 
@@ -210,13 +211,13 @@ class Bridge:
             action, _, name = str(callback.get("data", "")).partition(":")
             self._run(action, name)
         elif isinstance(text := message.get("text"), str):
-            self._text(text)
+            self._text(text, message.get("message_id"))
         elif isinstance(media := message.get("voice") or message.get("audio"), dict):
-            self._voice(media)
+            self._voice(media, message.get("message_id"))
         else:
             self.send("Only text and voice messages are supported.")
 
-    def _voice(self, media: dict) -> None:
+    def _voice(self, media: dict, message_id: int | None) -> None:
         """Transcribe on this Mac, show the user what was understood, then treat it as typed text."""
         try:
             if int(media.get("duration") or 0) > MAX_VOICE_SECONDS:
@@ -228,8 +229,8 @@ class Bridge:
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
             self.send(f"⚠ {e}")
             return
-        self.send(f"🎙 {text}")
-        self._run("orchestrator", text)
+        self.send(f"🎙 {text}", reply_to=message_id)
+        self._run("orchestrator", text, message_id)
 
     def _pair(self, sender: int | None, chat_id: int | None, text: str | None) -> None:
         code = self.pairing_code
@@ -256,26 +257,26 @@ class Bridge:
         self.log(f"Paired with Telegram user {sender}.")
         self.send("Paired. " + HELP)
 
-    def _text(self, text: str) -> None:
+    def _text(self, text: str, message_id: int | None) -> None:
         if not text.startswith("/"):
-            self._run("orchestrator", text)
+            self._run("orchestrator", text, message_id)
             return
         command, _, rest = text[1:].partition(" ")
-        self._run(command.split("@", 1)[0].lower(), rest.strip())
+        self._run(command.split("@", 1)[0].lower(), rest.strip(), message_id)
 
-    def _run(self, action: str, argument: str) -> None:
+    def _run(self, action: str, argument: str, message_id: int | None = None) -> None:
         try:
-            self._dispatch(action, argument)
+            self._dispatch(action, argument, message_id)
         except (RuntimeError, ValueError, PermissionError) as e:
             self.send(f"⚠ {e}")
 
-    def _dispatch(self, action: str, argument: str) -> None:
+    def _dispatch(self, action: str, argument: str, message_id: int | None) -> None:
         if action in ("start", "help"):
             self.send(HELP)
         elif action == "status":
             self.send(self._status_text())
         elif action == "orchestrator":
-            self.send(f"✓ {self.backend.message_orchestrator(argument)}")
+            self._delivered(message_id, f"✓ {self.backend.message_orchestrator(argument)}")
         elif action in ("report", "diff", "screen", "to") and not argument:
             self.send(f"Usage: /{action} <agent>{' <message>' if action == 'to' else ''}")
         elif action == "report":
@@ -288,7 +289,7 @@ class Bridge:
             name, _, text = argument.partition(" ")
             if not text.strip():
                 raise ValueError("Usage: /to <agent> <message>")
-            self.send(f"✓ {name}: {self.backend.message_agent(name, text.strip())}")
+            self._delivered(message_id, f"✓ {name}: {self.backend.message_agent(name, text.strip())}")
         else:
             self.send(f"Unknown command /{action}. Send /help for the list.")
 
@@ -348,12 +349,25 @@ class Bridge:
                 lines.append(f"  ⚠ {s['warning']}")
         return "\n".join(lines)
 
-    def send(self, text: str, buttons: list[list[dict]] | None = None) -> None:
+    def _delivered(self, message_id: int | None, text: str) -> None:
+        """Mark the user's message as delivered with a reaction rather than one more message in the chat."""
+        if message_id is not None and self.settings.chat_id is not None:
+            try:
+                reaction = [{"type": "emoji", "emoji": DELIVERED}]
+                self.api("setMessageReaction", {"chat_id": self.settings.chat_id, "message_id": message_id, "reaction": reaction})
+                return
+            except TelegramError as e:  # reactions disabled in this chat, or the message is gone
+                self.log(f"Could not react to a message ({e}); confirming in text.")
+        self.send(text)
+
+    def send(self, text: str, buttons: list[list[dict]] | None = None, reply_to: int | None = None) -> None:
         if self.settings.chat_id is None:
             return
         parts = chunks(text)
         for i, part in enumerate(parts):
             params: dict = {"chat_id": self.settings.chat_id, "text": part}
+            if reply_to is not None and i == 0:
+                params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
             if buttons and i == len(parts) - 1:
                 params["reply_markup"] = {"inline_keyboard": buttons}
             self.api("sendMessage", params)

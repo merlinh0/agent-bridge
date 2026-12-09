@@ -24,6 +24,8 @@
   no `press_keys` or `stop_agent`); `/status`, `/report`, `/diff`, `/screen` and `/to` read or message one agent;
   finished turns are posted with Report / Diff / Screen buttons, stalls with a Screen button. Long polling (no open
   port), one paired account, one running bot at a time, token kept in the macOS Keychain and out of every error.
+- Telegram: a delivered message gets a 👀 reaction instead of a "✓ typed into live session" reply, and the
+  transcript of a voice note replies to the note.
 - Voice notes on Telegram: transcribed locally with whisper.cpp (`agent-bridge voice setup` downloads the model,
   `agent-bridge voice test <file>` tries it), echoed back, then handled like typed text. `doctor` reports whether
   voice notes are ready.
