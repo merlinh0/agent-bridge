@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import git, say
 
-from agent_bridge import server, store, tern
+from agent_bridge import orchestrator, server, store, tern
 from agent_bridge import transcripts as tr
 from agent_bridge.models import Models
 
@@ -46,7 +46,7 @@ def test_a_failed_launch_leaves_nothing_behind(state, repo, fake_tern, monkeypat
     monkeypatch.setattr(tern, "spawn_tab", tern_is_closed)
     with pytest.raises(RuntimeError, match="not running"):
         start(repo, name="fix")
-    assert store.all_tasks() == [] and not list(store.WORKTREES.iterdir())
+    assert store.all_tasks() == [] and not list(store.WORKTREES.iterdir()) and not store.screenshots_dir("fix").exists()
     assert "agent/fix" not in git(repo, "branch", "--list")
     monkeypatch.setattr(tern, "spawn_tab", fake_tern.spawn_tab)
     assert start(repo, name="fix")["branch"] == "agent/fix"  # the same name works on retry
@@ -59,6 +59,33 @@ def test_auto_approve_needs_the_users_own_switch(state, repo, fake_tern):
     store.write_config({"allow_auto_approve": True})
     start(repo, auto_approve=True)
     assert "--auto-approve" in fake_tern.spawned[0]
+
+
+def test_agents_get_a_screenshots_directory_outside_their_checkout_and_rules_that_name_it(state, repo, fake_tern):
+    agent = start(repo, name="fix")
+    shots = store.screenshots_dir("fix")
+    argv = fake_tern.spawned[0]
+    rules = argv[argv.index("--append-system-prompt") + 1]
+
+    assert shots == state / "screenshots" / "fix" and shots.is_dir()
+    assert not shots.is_relative_to(agent["cwd"])
+    assert str(shots) in rules and "{screenshots}" not in rules
+    assert server._rules({"name": "orchestrator", "role": "orchestrator"}) == server.ORCHESTRATOR_RULES
+
+
+def test_resuming_recreates_the_screenshots_directory_and_cleanup_removes_it(state, repo, fake_tern):
+    agent = start(repo, name="fix")
+    finish(agent)
+    shots = store.screenshots_dir("fix")
+    shots.rmdir()  # an agent started before screenshots existed
+    fake_tern.close(agent["block"], None)
+
+    server.send_message("fix", "one more thing")
+    assert shots.is_dir()
+
+    (shots / "view.png").write_bytes(b"x")
+    server.stop_agent("fix", cleanup=True, force=True)
+    assert not shots.exists()
 
 
 # ---------------------------------------------------------------- model policy
@@ -246,6 +273,7 @@ def adopted(state, repo, fake_tern, tmp_path, monkeypatch):
 def test_adopting_a_live_pane_drives_it_in_place(adopted, fake_tern):
     agent, transcript = adopted
     assert agent["adopted"] and agent["session_file"] == str(transcript) and fake_tern.spawned == []
+    assert not store.screenshots_dir(agent["name"]).exists()  # its rules are the user's own: no screenshots to collect
     with pytest.raises(ValueError, match="already managed"):
         server.adopt_session(session_file=str(transcript))
 
@@ -433,3 +461,75 @@ def test_status_json_gives_the_tern_plugin_what_it_reads(state, repo, fake_tern,
     assert report["name"] == "fix" and report["state"] == "idle" and report["tern_block"] == agent["block"]
     assert report["last_message"] == "## Report\ndone" and report["branch"] == "agent/fix"
     assert {"model", "thinking", "engine", "cwd", "seconds_since_activity", "commits", "merge"} <= report.keys()
+
+
+# ---------------------------------------------------------------- shipping
+
+
+def test_ship_asks_an_idle_agent_to_push_and_open_a_draft_pull_request_and_records_it(state, repo, fake_tern):
+    agent = start(repo, name="fix")
+    finish(agent)
+
+    out = server.ship_agent("fix")
+
+    assert out == {"name": "fix", "branch": "agent/fix", "delivered": "typed into live session"}
+    ((block, message),) = fake_tern.submitted
+    assert block == agent["block"]
+    assert "git push -u origin agent/fix" in message and "gh pr create --draft" in message
+    assert "template" in message and "first line is the pull request's URL" in message
+    record = store.load("fix")
+    assert time.time() - record["shipped_at"] < 60
+    listed = server.list_agents()[0]
+    assert listed["state"] == "working" and listed["shipped_at"] == record["shipped_at"]  # the message left its mark too
+
+
+def test_ship_refuses_an_agent_that_is_working_or_has_nothing_of_its_own_to_push(state, repo, fake_tern):
+    busy = start(repo, name="busy")
+    say(busy, "user", text="Fix the bug")
+    with pytest.raises(RuntimeError, match="busy is working"):
+        server.ship_agent("busy")
+    start(repo, name="fresh")
+    with pytest.raises(RuntimeError, match="fresh is starting"):
+        server.ship_agent("fresh")
+    in_place = start(repo, name="inplace", isolate=False)  # works in the repository itself, on main
+    finish(in_place)
+    with pytest.raises(ValueError, match="'main', not a branch of its own"):
+        server.ship_agent("inplace")
+    store.save({"name": "loose", "engine": "omp", "cwd": "/tmp", "repo": None, "branch": None, "created_at": 0})
+    with pytest.raises(ValueError, match="no git repository and branch"):
+        server.ship_agent("loose")
+
+    assert fake_tern.submitted == [] and "shipped_at" not in store.load("busy")
+
+
+@pytest.mark.parametrize("on", ["HEAD", "develop"])
+def test_ship_also_refuses_a_detached_head_and_the_default_branch_the_origin_names(state, repo, fake_tern, on):
+    git(repo, "update-ref", "refs/remotes/origin/develop", "HEAD")
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+    agent = start(repo, name="fix")
+    finish(agent)
+    store.save({**store.load("fix"), "branch": on})  # an adopted session is wherever its user left it
+
+    with pytest.raises(ValueError, match="not a branch of its own"):
+        server.ship_agent("fix")
+
+    assert fake_tern.submitted == []
+
+
+def test_ship_resumes_an_agent_whose_tab_was_closed(state, repo, fake_tern):
+    agent = start(repo, name="fix")
+    finish(agent)
+    fake_tern.close(agent["block"], None)
+
+    out = server.ship_agent("fix")
+
+    assert out["delivered"] == "resumed session in a new tab"
+    assert fake_tern.spawned[-1][-1].startswith("Ship your work") and "shipped_at" in store.load("fix")
+
+
+def test_ship_agent_is_an_acting_tool_that_the_orchestrator_may_call():
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+
+    assert tools["ship_agent"].annotations == tools["send_message"].annotations
+    assert "ship_agent" in server.ORCHESTRATOR_RULES
+    assert "mcp__agent_bridge_ship_agent" not in orchestrator.DENIED_TOOLS

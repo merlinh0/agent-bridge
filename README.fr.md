@@ -80,7 +80,7 @@ Autres demandes possibles :
 Chaque outil indique à Claude ce qu'il fait, pour que Claude ne demande que là où c'est utile :
 
 - **Les outils de lecture s'exécutent sans demander** : `list_agents`, `get_agent`, `get_diff`, `wait_for_agents`, `capture_screen`, `discover_sessions`, `list_models`, `get_model_policy`.
-- **Les outils qui agissent demandent jusqu'à ce que tu les autorises** : `start_agent`, `send_message`, `adopt_session`, `set_model_policy`. Clique sur **Always allow** à la première demande, ou règle-les tous d'un coup dans **Customize › Connectors › agent-bridge › Tool permissions**.
+- **Les outils qui agissent demandent jusqu'à ce que tu les autorises** : `start_agent`, `send_message`, `ship_agent`, `adopt_session`, `set_model_policy`. Clique sur **Always allow** à la première demande, ou règle-les tous d'un coup dans **Customize › Connectors › agent-bridge › Tool permissions**.
 - **Les outils destructifs continuent de demander** : `stop_agent` (peut supprimer la copie et la branche d'un agent) et `press_keys` (peut approuver une commande qu'un agent veut lancer). Tu peux aussi les autoriser au même endroit, en connaissance de cause.
 
 Ce sont les demandes de Claude. Les demandes d'approbation propres à un agent, dans sa session, sont une autre chose : voir `auto_approve` dans [Sécurité](#sécurité).
@@ -95,6 +95,7 @@ Ce sont les demandes de Claude. Les demandes d'approbation propres à un agent, 
 | `list_agents()` / `get_agent(name, history?)` | Donne l'état, le modèle, le niveau de raisonnement, le dernier message (le rapport), les commits et les changements non commités |
 | `get_diff(name, path?, stat_only?)` | Montre tout ce qui a changé depuis le commit de base : commits, modifications en cours et nouveaux fichiers |
 | `send_message(name, message, model?, thinking?)` | Envoie une suite ou une correction. Si `model` ou `thinking` change, l'agent redémarre sur ce modèle avec tout son historique |
+| `ship_agent(name)` | Demande à un agent au repos de pousser sa branche et d'ouvrir une pull request brouillon (`gh pr create --draft`), puis de terminer son tour par l'URL de la PR. Refusé pendant qu'il travaille, sans branche à lui, et sur la branche principale du dépôt. À n'appeler que si tu demandes de livrer |
 | `wait_for_agents(names?, timeout_s?)` | Attend qu'un agent termine son tour |
 | `capture_screen(name)` / `press_keys(name, keys)` | Montre l'écran d'un agent et permet de répondre à une approbation ou une boîte de dialogue |
 | `stop_agent(name, cleanup?, force?)` | Ferme l'onglet. Avec `cleanup`, supprime aussi la copie de l'agent et sa branche, mais refuse s'il reste du travail non fusionné. Une session reprise est seulement oubliée : rien n'est fermé ni supprimé |
@@ -172,8 +173,17 @@ Ce que tu peux faire :
 
 - **Écrire n'importe quoi.** Dans la conversation principale, le texte part à l'orchestrateur. Il propose un plan, lance les agents quand tu dis go, et te répond là. Une réaction 👀 sur ton message signifie qu'il a été transmis. Ton premier message démarre l'orchestrateur. Une réponse de plus de 500 caractères est coupée : appuie sur **More** pour la suite.
 - **Un sujet par agent.** Chaque agent a son propre sujet (topic) dans la conversation du bot, créé dès que le bot le voit. Écris ou parle dans un sujet pour t'adresser à cet agent, et utilise `/report`, `/diff`, `/screen` sans nom. Si Telegram refuse les sujets, tout reste dans la conversation unique et tu passes par `/to <agent> <message>`.
-- **Utiliser les commandes.** `/status`, `/report <agent>` (le rapport complet), `/diff <agent>`, `/screen <agent>` (validations, boîtes de dialogue), et `/to <agent> <message>` pour parler directement à un agent.
-- **Être prévenu, en bref.** Quand un agent finit son tour, son sujet reçoit une ligne, `✅ nom : résumé · 3 files +40 −2`, avec les boutons **Report**, **Diff** et **Screen** pour le détail. Un agent bloqué déclenche une seule ligne d'avertissement.
+- **Utiliser les commandes.** `/status`, `/report <agent>` (le rapport complet), `/diff <agent>`, `/screen <agent>` (validations, boîtes de dialogue), `/ship <agent>`, et `/to <agent> <message>` pour parler directement à un agent.
+- **Être prévenu, en bref.** Quand un agent finit son tour, son sujet reçoit une ligne, `✅ nom : résumé · 3 files +40 −2`, avec les boutons **Report**, **Diff**, **Screen** et **Ship**, puis les captures d'écran qu'il a prises. Un agent bloqué déclenche une seule ligne d'avertissement.
+- **Livrer (Ship).** Le bouton **Ship**, `/ship [agent]` (sans nom dans le sujet de l'agent), ou « ship » / « ouvre la PR » dit à l'orchestrateur : l'agent pousse sa branche, ouvre une pull request **brouillon** avec `gh pr create --draft`, selon le modèle et les conventions de PR du dépôt, et termine son tour par l'URL de la PR. Ouvrir la pull request, c'est le rôle de Ship ; **Fix** et **Fix CI** (plus bas) demandent ensuite à l'agent de pousser ses corrections sur cette même branche. Il faut la CLI GitHub, connectée avec `gh auth login` (`agent-bridge doctor` vérifie qu'elle est là).
+- **Suivre la pull request.** Pour un agent livré, le bot lit la pull request la plus récente de sa branche dans ton dépôt (celle d'un fork, ou une fermée avant ta dernière livraison de l'agent, est ignorée) : au plus une fois par minute, un agent par vérification pour continuer à t'écouter, et toutes les 5 minutes tant que `gh` échoue. Il poste une ligne dans son sujet seulement quand quelque chose change :
+  - `🔗 nom : PR #123 (draft)` avec les boutons **PR** et **Preview**. L'URL de prévisualisation vient du commentaire `<!-- vercel-preview-url -->` que `github-actions[bot]` tient à jour ; si elle arrive plus tard, une ligne `👀 Preview ready` apporte le bouton ;
+  - `✅ CI green`, ou `❌ CI: lint, tests` avec un bouton **Fix CI**, une fois tous les checks terminés ;
+  - `🐛 Bugbot: 2 new comments` avec un bouton **Fix**, pour les commentaires en ligne de Cursor Bugbot (`cursor[bot]`), chacun compté une seule fois ;
+  - une ligne quand la PR est fusionnée ou fermée, puis le bot arrête de la suivre. Livrer l'agent à nouveau relance le suivi.
+
+  **Fix** et **Fix CI** tapent les constats dans la session de l'agent (fichier, ligne et commentaire ; checks en échec et leurs liens), présentés comme des constats de revue à évaluer et non comme des ordres, et lui demandent de corriger ce qui est réel, de pousser sur la même branche et de faire son rapport. 👀 sur la ligne signifie que c'est transmis. Ce qui a déjà été annoncé est gardé dans `~/.agent-bridge/telegram.json` : un redémarrage ne répète rien.
+- **Relire depuis le téléphone.** Les agents enregistrent des captures PNG de chaque vue qu'ils modifient, en largeur bureau et en largeur mobile, dans `~/.agent-bridge/screenshots/<agent>/`, hors de leur copie pour qu'elles ne soient jamais commitées, et disent dans leur Report quelles vues ils n'ont pas pu atteindre (connexion, données manquantes). Juste après la ligne de fin, le bot envoie dans le sujet de l'agent celles enregistrées depuis la dernière fois, en un seul album : 10 au plus, les plus récentes d'abord, avec le nom du fichier en légende. Chaque image n'est envoyée qu'une fois. Telegram n'accepte une photo que jusqu'à 10 Mo, 10 000 px pour sa largeur plus sa hauteur, et 20 fois plus longue que large : une image au-delà est nommée dans une ligne `⚠` au lieu d'être envoyée, et si Telegram refuse encore une photo d'un album, les autres arrivent une à une.
 - **Parler.** Un message vocal est transcrit sur ton Mac avec [whisper.cpp](https://github.com/ggml-org/whisper.cpp) : l'enregistrement ne quitte jamais la machine. Le bot réagit 👀 et le traite comme un message écrit. Installation, une seule fois :
   ```sh
   brew install whisper-cpp ffmpeg
@@ -188,10 +198,12 @@ Sécurité :
   - outils en lecture seule : pas de shell, pas de modification de fichiers ;
   - aucun serveur MCP à part agent-bridge ;
   - `press_keys` et `stop_agent` interdits : un message du téléphone ne peut ni valider une demande d'un agent ni supprimer son travail. Ça se fait devant le Mac.
+- **Pousser demande ton accord.** L'orchestrateur ne demande jamais de lui-même à un agent de pousser ni d'ouvrir une pull request. Un push ne suit que ton appui sur Ship, Fix ou Fix CI, ou ta demande de livrer faite à l'orchestrateur ; la pull request ouverte par Ship est un brouillon.
 - **Rien n'écoute sur le réseau.** Le bot fonctionne en long polling.
 - **Seul le compte appairé compte.** Les messages des autres comptes et des groupes sont ignorés. L'appairage se ferme après 5 codes faux.
 - **Un seul bot à la fois.** `--unpair` refuse de s'exécuter pendant qu'il tourne.
-- **Le token reste secret.** Son format est vérifié avant usage, et il n'apparaît jamais dans les journaux ni dans les erreurs.
+- **Le token reste secret.** Son format est vérifié avant usage, et il n'apparaît jamais dans les journaux ni dans les erreurs, y compris celles de l'envoi des photos.
+- **Les captures viennent du seul dossier de l'agent.** Le dossier et chaque fichier sont ouverts sans suivre les liens, puis vérifiés une fois ouverts ; les fichiers qui ne sont ni PNG ni JPEG sont ignorés.
 - `auto_approve` ne s'active toujours que depuis le terminal.
 - Les messages texte et vocaux sont pris en charge ; les autres médias reçoivent une courte explication.
 

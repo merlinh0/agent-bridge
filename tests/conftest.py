@@ -68,6 +68,7 @@ def state(tmp_path, monkeypatch):
         ("TASKS", root / "tasks"),
         ("WORKTREES", root / "worktrees"),
         ("SESSIONS", root / "sessions"),
+        ("SCREENSHOTS", root / "screenshots"),
         ("CONFIG", root / "config.json"),
     ):
         monkeypatch.setattr(store, name, value)

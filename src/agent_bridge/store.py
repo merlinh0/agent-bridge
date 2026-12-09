@@ -17,6 +17,7 @@ STATE = Path(os.environ.get("AGENT_BRIDGE_HOME") or Path.home() / ".agent-bridge
 TASKS = STATE / "tasks"
 WORKTREES = STATE / "worktrees"
 SESSIONS = STATE / "sessions"
+SCREENSHOTS = STATE / "screenshots"  # one directory per agent, outside its checkout: never committed
 CONFIG = STATE / "config.json"
 
 # Agent names become file names, directory names and git branch names.
@@ -29,7 +30,7 @@ def ensure_dirs() -> None:
     """Create the state tree, private to the user: it holds prompts, transcripts and source code."""
     STATE.mkdir(parents=True, exist_ok=True)
     STATE.chmod(0o700)
-    for d in (TASKS, WORKTREES, SESSIONS):
+    for d in (TASKS, WORKTREES, SESSIONS, SCREENSHOTS):
         d.mkdir(exist_ok=True)
 
 
@@ -55,10 +56,19 @@ def slug(text: str) -> str:
     return "-".join(words[:5])[:_MAX_NAME].strip("-") or "agent"
 
 
-def task_file(name: str) -> Path:
+def _checked(name: str) -> str:
     if len(name) > _MAX_NAME or not _NAME.fullmatch(name):
         raise ValueError(f"invalid agent name {name!r}: use lowercase letters, digits and dashes")
-    return TASKS / f"{name}.json"
+    return name
+
+
+def task_file(name: str) -> Path:
+    return TASKS / f"{_checked(name)}.json"
+
+
+def screenshots_dir(name: str) -> Path:
+    """Where an agent saves screenshots of the views it changed; the Telegram bot sends the new ones."""
+    return SCREENSHOTS / _checked(name)
 
 
 def unique_name(base: str) -> str:

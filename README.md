@@ -92,7 +92,7 @@ Other things you can ask:
 Every tool tells Claude what it does, so Claude asks only where it matters:
 
 - **Reading tools run without asking**: `list_agents`, `get_agent`, `get_diff`, `wait_for_agents`, `capture_screen`, `discover_sessions`, `list_models`, `get_model_policy`.
-- **Tools that act ask until you allow them**: `start_agent`, `send_message`, `adopt_session`, `set_model_policy`. Click **Always allow** on the first prompt, or set them all at once in **Customize › Connectors › agent-bridge › Tool permissions**.
+- **Tools that act ask until you allow them**: `start_agent`, `send_message`, `ship_agent`, `adopt_session`, `set_model_policy`. Click **Always allow** on the first prompt, or set them all at once in **Customize › Connectors › agent-bridge › Tool permissions**.
 - **Destructive tools keep asking**: `stop_agent` (can delete an agent's copy and branch) and `press_keys` (can approve a command an agent wants to run). You can still allow them there, knowingly.
 
 These are Claude's prompts. An agent's own approval prompts, inside its session, are a separate thing: see `auto_approve` under [Security](#security).
@@ -107,6 +107,7 @@ These are Claude's prompts. An agent's own approval prompts, inside its session,
 | `list_agents()` / `get_agent(name, history?)` | Shows state, model, thinking level, last message (the report), commits and uncommitted changes |
 | `get_diff(name, path?, stat_only?)` | Shows everything changed since the base commit: commits, uncommitted edits and new files |
 | `send_message(name, message, model?, thinking?)` | Sends a follow-up or a correction. Passing `model` or `thinking` restarts the agent on that model, with its full history |
+| `ship_agent(name)` | Asks an idle agent to push its branch and open a draft pull request (`gh pr create --draft`), then end its turn with the PR's URL. Refused while it works, without a branch of its own, and on the repository's main branch. Call it only when you ask to ship |
 | `wait_for_agents(names?, timeout_s?)` | Blocks until an agent finishes its turn |
 | `capture_screen(name)` / `press_keys(name, keys)` | Shows an agent's screen and answers approval prompts or dialogs |
 | `stop_agent(name, cleanup?, force?)` | Closes the tab, and with `cleanup` removes the agent's copy and branch. Refuses if work is unmerged. An adopted session is only forgotten: nothing of it is closed or deleted |
@@ -184,8 +185,17 @@ What you can do:
 
 - **Write anything.** In the main chat the text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies there. A 👀 reaction on your message means it was delivered. The first message starts the orchestrator. Replies over 500 characters are cut: tap **More** for the rest.
 - **One topic per agent.** Each agent gets its own topic in the bot's chat, created when the bot first sees it. Write or speak in a topic to talk to that agent, and use `/report`, `/diff`, `/screen` there without a name. If Telegram refuses topics, everything stays in the one chat and you use `/to <agent> <message>`.
-- **Use commands.** `/status`, `/report <agent>` (the full report), `/diff <agent>`, `/screen <agent>` (approvals, dialogs), and `/to <agent> <message>` to talk to one agent directly.
-- **Get notified, briefly.** When an agent finishes its turn, its topic gets one line, `✅ name: summary · 3 files +40 −2`, with **Report**, **Diff** and **Screen** buttons for the details. A stalled agent gets one warning line.
+- **Use commands.** `/status`, `/report <agent>` (the full report), `/diff <agent>`, `/screen <agent>` (approvals, dialogs), `/ship <agent>`, and `/to <agent> <message>` to talk to one agent directly.
+- **Get notified, briefly.** When an agent finishes its turn, its topic gets one line, `✅ name: summary · 3 files +40 −2`, with **Report**, **Diff**, **Screen** and **Ship** buttons, then the screenshots it took. A stalled agent gets one warning line.
+- **Ship.** The **Ship** button, `/ship [agent]` (no name needed in the agent's topic), or "ship" / "open the PR" said to the orchestrator: the agent pushes its branch, opens a **draft** pull request with `gh pr create --draft`, following the repository's pull request template and conventions, and ends its turn with the PR's URL. Opening the pull request is Ship's job; **Fix** and **Fix CI** (below) later ask the agent to push its fixes to that same branch. It needs the GitHub CLI, logged in with `gh auth login` (`agent-bridge doctor` checks that it is there).
+- **Follow the pull request.** For a shipped agent the bot reads the newest pull request of its branch in your repository (a fork's, or one that closed before you last shipped the agent, is ignored): at most once a minute, one agent per check so that it keeps listening to you, and every 5 minutes while `gh` keeps failing. It posts one line in the topic only when something changes:
+  - `🔗 name: PR #123 (draft)` with **PR** and **Preview** buttons. The preview URL comes from the `<!-- vercel-preview-url -->` comment that `github-actions[bot]` keeps up to date; if it appears later, a `👀 Preview ready` line brings the button;
+  - `✅ CI green`, or `❌ CI: lint, tests` with a **Fix CI** button, once every check has finished;
+  - `🐛 Bugbot: 2 new comments` with a **Fix** button, for the inline comments of Cursor Bugbot (`cursor[bot]`), each counted once;
+  - one line when the PR is merged or closed, and then the bot stops watching it. Shipping the agent again starts a new look.
+
+  **Fix** and **Fix CI** type the findings into the agent's session (file, line and comment; failed checks and their links), framed as review findings to weigh and not as orders, and ask it to fix what is real, push to the same branch and report. 👀 on the line means it was delivered. What was already announced is kept in `~/.agent-bridge/telegram.json`, so a restart does not repeat it.
+- **Review from the phone.** Agents save PNG screenshots of every view they change, at desktop and mobile width, in `~/.agent-bridge/screenshots/<agent>/`, outside their checkout so they are never committed, and name in their Report the views they could not reach (login, missing data). Right after the finished line the bot sends the ones saved since the last time into the agent's topic, as one album: up to 10, newest first, with the file names as captions. Each image is sent once. Telegram takes a photo only up to 10 MB, 10 000 px for its width plus its height, and 20 times as long as wide: an image beyond that is named in a `⚠` line instead of being sent, and if Telegram still refuses one photo of an album, the others come one by one.
 - **Speak.** A voice note is transcribed on your Mac with [whisper.cpp](https://github.com/ggml-org/whisper.cpp): the recording never leaves the machine. The bot reacts 👀 and treats it as typed text. One-time setup:
   ```sh
   brew install whisper-cpp ffmpeg
@@ -200,10 +210,12 @@ Security:
   - read-only built-in tools only: no shell, no file edits;
   - no MCP server other than agent-bridge;
   - `press_keys` and `stop_agent` denied, so a phone message can't approve an agent's prompt or delete its work. Do those at the Mac.
+- **Pushing needs your say-so.** The orchestrator never asks an agent to push or open a pull request on its own initiative. A push follows only your tap on Ship, Fix or Fix CI, or your telling the orchestrator to ship; the pull request Ship opens is a draft.
 - **Nothing listens on the network.** The bot uses long polling.
 - **Only the paired account counts.** Messages from any other account and from group chats are ignored. Pairing closes after 5 wrong codes.
 - **One bot at a time.** `--unpair` refuses to run while the bot is running.
-- **The token stays secret.** Its format is checked before use, and it never appears in logs or errors.
+- **The token stays secret.** Its format is checked before use, and it never appears in logs or errors, including those of photo uploads.
+- **Screenshots come from the agent's own directory only.** The directory and each file in it are opened without following links and checked once open; files that are not PNG or JPEG are ignored.
 - `auto_approve` keeps its terminal-only switch.
 - Text and voice messages are supported; other media get a short explanation.
 
@@ -214,7 +226,7 @@ Security:
 | `AGENT_BRIDGE_HOME` | `~/.agent-bridge` (tasks, worktrees, sessions, `config.json`) |
 | `AGENT_BRIDGE_ISOLATION` | ovnfs when installed, else git worktrees; `worktree` forces git worktrees |
 | `AGENT_BRIDGE_TERN_SESSION` | `agents` |
-| `AGENT_BRIDGE_TERN` / `AGENT_BRIDGE_OMP` / `AGENT_BRIDGE_CLAUDE` / `AGENT_BRIDGE_OVNFS` | auto-detected |
+| `AGENT_BRIDGE_TERN` / `AGENT_BRIDGE_OMP` / `AGENT_BRIDGE_CLAUDE` / `AGENT_BRIDGE_OVNFS` / `AGENT_BRIDGE_GH` | auto-detected |
 | `AGENT_BRIDGE_OMP_SESSIONS` | `~/.omp/agent/sessions` |
 | `AGENT_BRIDGE_TELEGRAM_TOKEN` | read from the macOS Keychain (`agent-bridge-telegram`) |
 

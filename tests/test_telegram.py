@@ -6,8 +6,11 @@ import http.client
 import io
 import json
 import os
+import struct
 import urllib.error
 import urllib.request
+from email import policy
+from email.parser import BytesParser
 
 import pytest
 from conftest import say
@@ -205,3 +208,189 @@ def test_model_download_rejects_a_truncated_or_altered_file(state, monkeypatch):
     with pytest.raises(RuntimeError, match="incomplete or altered"):
         voice.download_models(lambda *_: None)
     assert list((store.STATE / "models").iterdir()) == []
+
+
+# ---------------------------------------------------------------- photo uploads
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\r\n--pixels\r\n"  # looks like part of a multipart body: it must still arrive intact
+
+
+class Reply(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def parse_multipart(headers: dict, body: bytes) -> dict[str, tuple[str | None, str, bytes]]:
+    """{field: (file name, content type, content)} of a multipart/form-data request."""
+    raw = b"Content-Type: " + headers["Content-type"].encode() + b"\r\n\r\n" + body
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    return {
+        part.get_param("name", header="content-disposition"): (
+            part.get_filename(),
+            part.get_content_type(),
+            part.get_payload(decode=True),
+        )
+        for part in message.iter_parts()
+    }
+
+
+def capture_upload(monkeypatch, result: object = True) -> dict:
+    seen: dict = {}
+
+    def accept(request, timeout):
+        seen.update(url=request.full_url, headers=dict(request.header_items()), body=request.data, timeout=timeout)
+        return Reply(json.dumps({"ok": True, "result": result}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", accept)
+    return seen
+
+
+def test_an_album_goes_up_as_multipart_with_json_for_what_is_not_text(monkeypatch):
+    seen = capture_upload(monkeypatch, [{"message_id": 9}])
+    media = [{"type": "photo", "media": "attach://photo0", "caption": "reports-desktop.png"}]
+    params = {"chat_id": 111, "message_thread_id": 7, "media": media}
+
+    result = telegram.http_upload(TOKEN)("sendMediaGroup", params, {"photo0": ("reports-desktop.png", PNG)})
+
+    assert result == [{"message_id": 9}] and seen["url"] == f"{telegram.API}/bot{TOKEN}/sendMediaGroup"
+    assert seen["headers"]["Content-type"].startswith("multipart/form-data; boundary=")
+    fields = parse_multipart(seen["headers"], seen["body"])
+    assert fields["chat_id"][2] == b"111" and fields["message_thread_id"][2] == b"7"
+    assert json.loads(fields["media"][2]) == media
+    assert fields["photo0"] == ("reports-desktop.png", "image/png", PNG)
+    assert seen["timeout"] == telegram.UPLOAD_TIMEOUT
+
+
+def test_a_file_name_cannot_inject_headers_or_parts(monkeypatch):
+    seen = capture_upload(monkeypatch)
+    evil = 'x.png"\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n999'
+
+    telegram.http_upload(TOKEN)("sendPhoto", {"chat_id": 111}, {"photo": (evil, PNG)})
+
+    body = seen["body"]
+    assert body.count(b"Content-Disposition:") == 2 and body.count(b'name="chat_id"') == 1  # one part each, as sent
+    fields = parse_multipart(seen["headers"], body)
+    assert set(fields) == {"chat_id", "photo"} and fields["chat_id"][2] == b"111"
+    file_name = fields["photo"][0]
+    assert file_name and file_name.startswith("x.png") and not {"\r", "\n", '"'} & set(file_name)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda request: urllib.error.HTTPError(request.full_url, 413, "Too Large", {}, io.BytesIO(b"<html>too big</html>")),
+        lambda request: urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"ok": false, "description": "Bad Request: PHOTO_INVALID_DIMENSIONS"}'),
+        ),
+        lambda request: urllib.error.URLError(OSError("nodename nor servname provided")),
+        lambda request: http.client.InvalidURL(f"URL can't contain control characters. {request.full_url!r}"),
+        lambda request: http.client.RemoteDisconnected("Remote end closed connection without response"),
+        lambda request: ConnectionResetError(54, "Connection reset by peer"),
+        lambda request: TimeoutError("timed out"),
+    ],
+    ids=["too-big", "bad-image", "offline", "invalid-url", "dropped", "reset", "timeout"],
+)
+def test_upload_errors_never_reveal_the_token(monkeypatch, failure):
+    def refuse(request, timeout):
+        raise failure(request)
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+
+    with pytest.raises(telegram.TelegramError) as caught:
+        telegram.http_upload(TOKEN)("sendMediaGroup", {"chat_id": 111}, {"photo0": ("a.png", PNG)})
+
+    assert TOKEN not in str(caught.value) and caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert "sendMediaGroup" in str(caught.value)
+
+
+def test_an_upload_error_carries_telegrams_reason_and_status(monkeypatch):
+    def refuse(request, timeout):
+        body = io.BytesIO(b'{"ok": false, "description": "Bad Request: PHOTO_INVALID_DIMENSIONS"}')
+        raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, body)
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+
+    with pytest.raises(telegram.TelegramError, match="PHOTO_INVALID_DIMENSIONS") as caught:
+        telegram.http_upload(TOKEN)("sendPhoto", {"chat_id": 111}, {"photo": ("a.png", PNG)})
+
+    assert caught.value.status == 400
+
+
+def test_an_upload_answered_with_ok_false_or_garbage_is_an_error(monkeypatch):
+    for answer in (b'{"ok": false, "description": "Forbidden: bot was blocked"}', b"<html>not json</html>"):
+        monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout, answer=answer: Reply(answer))
+        with pytest.raises(telegram.TelegramError) as caught:
+            telegram.http_upload(TOKEN)("sendPhoto", {"chat_id": 111}, {"photo": ("a.png", PNG)})
+        assert TOKEN not in str(caught.value)
+
+
+# ---------------------------------------------------------------- what Telegram takes as a photo
+
+
+def png_header(width: int, height: int) -> bytes:
+    return (
+        telegram.PNG_SIGNATURE
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + struct.pack(">II", width, height)
+        + b"\x08\x02\x00\x00\x00"
+        + bytes(4)
+    )
+
+
+def jpeg_header(width: int, height: int, marker: int = 0xC0, before: bytes = b"") -> bytes:
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    frame = bytes([0xFF, marker]) + struct.pack(">HBHHB", 17, 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+    return b"\xff\xd8" + before + app0 + frame
+
+
+def test_the_size_of_a_png_or_a_jpeg_is_read_from_its_header():
+    assert telegram.image_size(png_header(1440, 900)) == (1440, 900)
+    assert telegram.image_size(jpeg_header(390, 844)) == (390, 844)
+    assert telegram.image_size(jpeg_header(390, 844, marker=0xC2)) == (390, 844)  # progressive
+    # Padding comes before a marker, and a segment such as a comment is stepped over by its length.
+    comment = b"\xff\xff\xfe" + struct.pack(">H", 7) + b"hello"
+    assert telegram.image_size(jpeg_header(1, 2, before=comment)) == (1, 2)
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        b"",
+        b"GIF89a, not a photo",
+        telegram.PNG_SIGNATURE + bytes(4),
+        png_header(1, 1)[:20],  # cut inside its header
+        b"\xff\xd8\xff",
+        b"\xff\xd8\xff\xe0\x00",
+        jpeg_header(5, 5)[:-12],  # cut inside its frame, before the width
+        b"\xff\xd8\xff\x00\x00\x00\x00\x00\x00\x00\x00",  # not a segment
+    ],
+)
+def test_the_size_of_what_is_not_an_image_or_has_a_cut_header_is_unknown(image):
+    assert telegram.image_size(image) is None
+    assert telegram.photo_shape_refusal(image) is None  # Telegram will be the judge of it
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "refused"),
+    [
+        (1440, 900, False),
+        (390, 844, False),
+        (5000, 5000, False),  # width plus height: exactly 10000
+        (5000, 5001, True),
+        (400, 8000, False),  # the longer side exactly 20 times the shorter
+        (390, 8000, True),
+        (8000, 390, True),
+        (0, 100, True),
+    ],
+)
+def test_telegrams_limits_on_the_shape_of_a_photo(width, height, refused):
+    assert (telegram.photo_shape_refusal(png_header(width, height)) is not None) is refused
+    assert (telegram.photo_shape_refusal(jpeg_header(width, height)) is not None) is refused

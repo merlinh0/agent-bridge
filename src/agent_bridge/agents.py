@@ -1,4 +1,4 @@
-"""What an agent is doing and what it changed, read from Tern, its session transcript and git.
+"""What an agent is doing and what it changed, read from Tern, its session transcript and git; its pull request, from gh.
 
 Nothing here writes state or needs the MCP server, so the command line reads it too
 (`agent-bridge status`, `agent-bridge diff`), cheaply enough for the Tern plugin to poll.
@@ -6,8 +6,12 @@ Nothing here writes state or needs the MCP server, so the command line reads it 
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from . import checkouts, proc, store, tern, transcripts
@@ -16,6 +20,12 @@ STALL_SECONDS = 90  # a turn with no transcript activity for this long may be wa
 STARTUP_SECONDS = 20  # no transcript this long after launch: probably a startup dialog
 MAX_UNTRACKED_DIFFS = 200
 BUSY = ("starting", "working")
+
+GH = proc.find_executable("gh", os.environ.get("AGENT_BRIDGE_GH"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh")
+GH_TIMEOUT = 20  # seconds per gh call: the Telegram bot polls between calls, so a stuck network must not freeze it
+BUGBOT = "cursor[bot]"  # the author of Cursor Bugbot's inline review comments
+PREVIEW_AUTHOR = "github-actions[bot]"
+PREVIEW_MARKER = "<!-- vercel-preview-url -->"  # starts the comment where the preview deployment's URL is kept up to date
 
 
 def git_root(path: Path | str) -> Path | None:
@@ -96,6 +106,8 @@ def observe(t: dict, blocks: dict[int, dict]) -> Observation:
     }
     if t.get("adopted"):
         status["adopted"] = True
+    if t.get("shipped_at"):
+        status["shipped_at"] = t["shipped_at"]
     if state == "working" and age is not None and age > STALL_SECONDS:
         status["warning"] = "no transcript activity for a while: may be waiting on an approval or dialog (see capture_screen)"
     elif state == "starting" and time.time() - t.get("sent_at", t["created_at"]) > STARTUP_SECONDS:
@@ -157,3 +169,104 @@ def diff(t: dict, path: str | None = None, stat_only: bool = False, max_chars: i
     if len(out) > max_chars:
         out = out[:max_chars] + f"\n… truncated ({len(out)} chars total; narrow with path= or raise max_chars)"
     return out
+
+
+def _gh(cwd: str, *args: str) -> str:
+    if not GH:
+        raise RuntimeError("gh not found; install the GitHub CLI (https://cli.github.com) and run `gh auth login`")
+    return proc.run([GH, *args], cwd=cwd, timeout=GH_TIMEOUT)
+
+
+def _gh_list(cwd: str, endpoint: str) -> list[dict]:
+    """Every item of a paginated REST list. gh fills {owner} and {repo} from the checkout's remote."""
+    return [item for page in json.loads(_gh(cwd, "api", "--paginate", "--slurp", endpoint)) for item in page]
+
+
+def pr_status(t: dict) -> dict | None:
+    """The pull request of an agent's branch, read with gh in its checkout; None until there is one.
+
+    {"number", "url", "state": open | merged | closed, "draft",
+     "checks": [{"name", "state": pending | success | failure, "url"}],
+     "preview": the preview deployment's https URL, or None,
+     "comments": [{"id", "path", "line", "body", "url"}]}  Cursor Bugbot's inline review comments
+    The newest pull request of the branch in this repository: a fork's pull request from a branch of the same name
+    is not the agent's, and one that closed before the agent was last asked to ship belongs to an earlier life of the
+    branch name (None: the agent has not opened its pull request yet).
+    The preview and the comments are read only while the pull request is open. Raises RuntimeError when gh fails.
+    """
+    cwd = t["cwd"]
+    fields = "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt"
+    try:
+        found = json.loads(_gh(cwd, "pr", "list", "--head", t["branch"], "--state", "all", "--limit", "10", "--json", fields))
+        own = [row for row in found if not row.get("isCrossRepository")]
+        if not own:
+            return None
+        raw = max(own, key=lambda row: row.get("createdAt") or "")  # ISO 8601 UTC: it sorts as time does
+        state = raw["state"].lower()
+        if state != "open" and _before(raw.get("closedAt"), t.get("shipped_at")):
+            return None
+        pr = {
+            "number": raw["number"],
+            "url": raw["url"],
+            "state": state,
+            "draft": bool(raw.get("isDraft")),
+            "checks": _checks(raw.get("statusCheckRollup") or []),
+            "preview": None,
+            "comments": [],
+        }
+        if pr["state"] == "open":
+            pr["comments"] = _bugbot(_gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/comments?per_page=100"))
+            pr["preview"] = _preview(_gh_list(cwd, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/comments?per_page=100"))
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise RuntimeError(f"unexpected answer from gh ({type(e).__name__}: {e})") from e
+    return pr
+
+
+def _before(when: str | None, epoch: float | None) -> bool:
+    """True when `when`, a time as GitHub writes it (ISO 8601), is earlier than `epoch` seconds; False when either is unknown."""
+    if not when or not epoch:
+        return False
+    try:
+        return datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp() < epoch
+    except ValueError:
+        return False
+
+
+def _checks(rollup: list[dict]) -> list[dict]:
+    """GitHub's check runs and commit statuses, each as pending, success or failure."""
+    checks = []
+    for item in rollup:
+        if "context" in item:  # a commit status
+            name, url = item["context"], item.get("targetUrl")
+            state = {"SUCCESS": "success", "FAILURE": "failure", "ERROR": "failure"}.get(item.get("state"), "pending")
+        else:  # a check run
+            name, url = item.get("name"), item.get("detailsUrl")
+            ok = item.get("conclusion") in ("SUCCESS", "NEUTRAL", "SKIPPED")
+            state = ("success" if ok else "failure") if item.get("status") == "COMPLETED" else "pending"
+        checks.append({"name": name or "(unnamed check)", "state": state, "url": url or None})
+    return checks
+
+
+def _bugbot(comments: list[dict]) -> list[dict]:
+    return [
+        {
+            "id": c["id"],
+            "path": c.get("path"),
+            "line": c.get("line") or c.get("original_line"),
+            "body": c.get("body") or "",
+            "url": c.get("html_url"),
+        }
+        for c in comments
+        if (c.get("user") or {}).get("login") == BUGBOT
+    ]
+
+
+def _preview(comments: list[dict]) -> str | None:
+    """The preview's URL, from the newest comment the preview workflow wrote (it is the only author trusted for it)."""
+    for comment in reversed(comments):
+        body = comment.get("body") or ""
+        if (comment.get("user") or {}).get("login") != PREVIEW_AUTHOR or not body.lstrip().startswith(PREVIEW_MARKER):
+            continue
+        if url := re.search(r"https://[^\s<>\"')\]]+", body):
+            return url.group(0).rstrip(".,;:")
+    return None

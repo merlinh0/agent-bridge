@@ -38,3 +38,19 @@
 - Hardened for untrusted tool arguments: validated agent names, confined session files, no shell or option
   parsing of caller text, fail-closed cleanup, `auto_approve` off until the user enables it, nothing typed
   into a pane whose agent has exited, owner-only state.
+- `ship_agent` (MCP tool), the Ship button on a finished agent's Telegram line and `/ship [agent]`: the agent pushes
+  its branch and opens a draft pull request (`gh pr create --draft`, in the repository's PR conventions), then ends its
+  turn with the PR's URL. Refused while the agent works, without a git branch of its own, and on the repository's main
+  branch; the orchestrator ships only when the user asks.
+- Telegram follows a shipped agent's pull request, reading the newest one of its branch in the repository (not a
+  fork's, not one closed before the last shipping) with `gh`: one agent per check, once a minute each, every five
+  minutes while `gh` keeps failing. It posts one line in the agent's topic per change: opened (PR and Preview
+  buttons), preview ready, CI green or red (Fix CI), new Cursor Bugbot comments (Fix), merged or closed. Fix and Fix
+  CI type the findings into the agent's session as review findings to weigh, with a request to fix what is real and
+  push to the same branch. What was announced is kept in `telegram.json`, so a restart does not repeat it.
+- Screenshots for front-end work: each agent saves PNGs of the views it changed, at desktop and mobile width, in
+  `~/.agent-bridge/screenshots/<agent>/` (outside its checkout) and names in its Report the views it could not reach.
+  The bot sends the new ones after the finished line, as one album of up to 10, through a multipart upload whose
+  errors never contain the bot token. What Telegram would not take as a photo (over 10 MB, or too big or too long a
+  shape) is named in a warning, and a photo it refuses does not sink the others of its album. The directory and its
+  files are opened without following links.
