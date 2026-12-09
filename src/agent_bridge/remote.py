@@ -52,7 +52,7 @@ HELP = """Write anything to talk to the orchestrator: give it a goal, approve it
 /screen <agent> – what its tab shows (approvals, dialogs)
 /to <agent> <message> – message one agent directly
 
-Voice notes work too: they are transcribed on the Mac, and you see what was understood.
+Voice notes work too: they are transcribed on the Mac. 👀 on your message means it was delivered.
 You get a message here whenever an agent finishes its turn."""
 
 NOT_PAIRED = "This bot is not paired yet. Send the 6-digit code shown in the terminal where `agent-bridge telegram` runs."
@@ -218,7 +218,7 @@ class Bridge:
             self.send("Only text and voice messages are supported.")
 
     def _voice(self, media: dict, message_id: int | None) -> None:
-        """Transcribe on this Mac, show the user what was understood, then treat it as typed text."""
+        """Transcribe on this Mac, then treat it as typed text: the 👀 reaction is the only acknowledgement."""
         try:
             if int(media.get("duration") or 0) > MAX_VOICE_SECONDS:
                 raise RuntimeError(f"this recording is longer than {MAX_VOICE_SECONDS // 60} minutes; split it or type it")
@@ -229,7 +229,6 @@ class Bridge:
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
             self.send(f"⚠ {e}")
             return
-        self.send(f"🎙 {text}", reply_to=message_id)
         self._run("orchestrator", text, message_id)
 
     def _pair(self, sender: int | None, chat_id: int | None, text: str | None) -> None:
@@ -360,14 +359,12 @@ class Bridge:
                 self.log(f"Could not react to a message ({e}); confirming in text.")
         self.send(text)
 
-    def send(self, text: str, buttons: list[list[dict]] | None = None, reply_to: int | None = None) -> None:
+    def send(self, text: str, buttons: list[list[dict]] | None = None) -> None:
         if self.settings.chat_id is None:
             return
         parts = chunks(text)
         for i, part in enumerate(parts):
             params: dict = {"chat_id": self.settings.chat_id, "text": part}
-            if reply_to is not None and i == 0:
-                params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
             if buttons and i == len(parts) - 1:
                 params["reply_markup"] = {"inline_keyboard": buttons}
             self.api("sendMessage", params)

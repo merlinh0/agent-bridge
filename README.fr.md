@@ -173,7 +173,7 @@ Ce que tu peux faire :
 - **Écrire n'importe quoi.** Le texte part à l'orchestrateur. Il propose un plan, lance les agents quand tu dis go, et te répond dans la conversation. Une réaction 👀 sur ton message signifie qu'il a été transmis. Ton premier message démarre l'orchestrateur.
 - **Utiliser les commandes.** `/status`, `/report <agent>`, `/diff <agent>`, `/screen <agent>` (validations, boîtes de dialogue), et `/to <agent> <message>` pour parler directement à un agent.
 - **Être prévenu.** Quand un agent finit son tour, le bot envoie son rapport avec les boutons **Report**, **Diff** et **Screen**. Un agent bloqué déclenche un seul avertissement.
-- **Parler.** Un message vocal est transcrit sur ton Mac avec [whisper.cpp](https://github.com/ggml-org/whisper.cpp) : l'enregistrement ne quitte jamais la machine. Le bot affiche ce qu'il a compris (🎙 …), puis le traite comme un message écrit. Installation, une seule fois :
+- **Parler.** Un message vocal est transcrit sur ton Mac avec [whisper.cpp](https://github.com/ggml-org/whisper.cpp) : l'enregistrement ne quitte jamais la machine. Le bot réagit 👀 et le traite comme un message écrit. Installation, une seule fois :
   ```sh
   brew install whisper-cpp ffmpeg
   agent-bridge voice setup          # télécharge les modèles (~575 Mo, SHA-256 vérifié) dans ~/.agent-bridge/models

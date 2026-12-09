@@ -185,7 +185,7 @@ What you can do:
 - **Write anything.** The text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies in the chat. A 👀 reaction on your message means it was delivered. The first message starts the orchestrator.
 - **Use commands.** `/status`, `/report <agent>`, `/diff <agent>`, `/screen <agent>` (approvals, dialogs), and `/to <agent> <message>` to talk to one agent directly.
 - **Get notified.** When an agent finishes its turn, the bot posts its report with **Report**, **Diff** and **Screen** buttons. A stalled agent gets one warning.
-- **Speak.** A voice note is transcribed on your Mac with [whisper.cpp](https://github.com/ggml-org/whisper.cpp): the recording never leaves the machine. The bot shows what it understood (🎙 …), then treats it as typed text. One-time setup:
+- **Speak.** A voice note is transcribed on your Mac with [whisper.cpp](https://github.com/ggml-org/whisper.cpp): the recording never leaves the machine. The bot reacts 👀 and treats it as typed text. One-time setup:
   ```sh
   brew install whisper-cpp ffmpeg
   agent-bridge voice setup          # downloads the speech models (~575 MB, SHA-256 checked) into ~/.agent-bridge/models

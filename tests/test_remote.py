@@ -233,23 +233,15 @@ def voice_update(update_id: int, **voice: object) -> dict:
     return {"update_id": update_id, "message": message}
 
 
-def test_a_voice_note_is_transcribed_echoed_and_sent_to_the_orchestrator(api, agents, settings):
+def test_a_voice_note_is_transcribed_and_sent_to_the_orchestrator_with_only_a_reaction(api, agents, settings):
     b = bridge(api, agents, paired(settings))
 
     receive(b, api, voice_update(1, file_id="AwAD", file_size=12_000, duration=4))
 
     assert ("getFile", {"file_id": "AwAD"}) in api.calls
     assert agents.downloaded == ["voice/AwAD.oga"]
-    assert api.sent() == ["🎙 ajoute un export CSV"] and api.reactions() == [(101, "👀")]
-    assert (
-        "sendMessage",
-        {
-            "chat_id": ME,
-            "text": "🎙 ajoute un export CSV",
-            "reply_parameters": {"message_id": 101, "allow_sending_without_reply": True},
-        },
-    ) in api.calls
     assert agents.to_orchestrator == ["ajoute un export CSV"]
+    assert api.reactions() == [(101, "👀")] and api.sent() == []
 
 
 def test_a_voice_note_that_cannot_be_transcribed_explains_why(api, agents, settings):
