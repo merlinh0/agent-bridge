@@ -1,4 +1,4 @@
-"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | auto-approve | notify | telegram`."""
+"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | auto-approve | notify | telegram | voice`."""
 
 from __future__ import annotations
 
@@ -184,6 +184,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     allowed = store.read_config().get("allow_auto_approve")
     print(f"  auto_approve: {'allowed' if allowed else 'refused (enable with `agent-bridge auto-approve on`)'}")
     print(f"  notifications: {'on' if NOTIFY_HOOK.exists() else 'off (enable with `agent-bridge notify on`)'}")
+    from . import voice
+
+    print(f"  voice notes: {'ready (local whisper.cpp)' if voice.find() else 'off: ' + '; '.join(voice.missing())}")
     print("\nAll required checks passed." if all(required) else "\nSome required checks failed.")
     sys.exit(0 if all(required) else 1)
 
@@ -251,16 +254,50 @@ def cmd_telegram(args: argparse.Namespace) -> None:
     if running:
         raise RuntimeError(f"the bot is already running (pid {running}); Telegram allows one poller per bot")
     store.ensure_dirs()
-    api = telegram.http_transport(telegram.read_token(os.environ))
+    token = telegram.read_token(os.environ)
+    api = telegram.http_transport(token)
     bot = api("getMe", {})
     print(f"Telegram bot @{bot['username']} (https://t.me/{bot['username']})")
     lock.write_text(str(os.getpid()), encoding="utf-8")
     try:
-        remote.Bridge(api, remote.live_backend(server_command()), settings, lambda line: print(line, flush=True)).run_forever()
+        backend = remote.live_backend(server_command(), telegram.http_download(token))
+        remote.Bridge(api, backend, settings, lambda line: print(line, flush=True)).run_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
         lock.unlink(missing_ok=True)
+
+
+def cmd_voice(args: argparse.Namespace) -> None:
+    """Set up local transcription of Telegram voice notes, or try it on an audio file."""
+    from . import voice
+
+    if args.action == "test":
+        if not args.file:
+            raise ValueError("usage: agent-bridge voice test <audio file>")
+        transcriber = voice.find(str(store.read_config().get("voice_language") or "auto"))
+        if transcriber is None:
+            raise RuntimeError("voice notes are not set up: " + "; ".join(voice.missing()))
+        try:
+            audio = Path(args.file).read_bytes()
+        except OSError as e:
+            raise RuntimeError(f"cannot read {args.file}: {e.strerror}") from e
+        print(transcriber(audio))
+        return
+    tools = [need for need in voice.missing() if "speech models" not in need]
+    if tools:
+        raise RuntimeError("install these first, then run `agent-bridge voice setup` again: " + "; ".join(tools))
+    shown: dict[str, int] = {}
+
+    def progress(name: str, done: int, total: int) -> None:
+        percent = done * 100 // total
+        if percent >= shown.get(name, -10) + 10:
+            shown[name] = percent
+            print(f"  {name}: {percent}% of {total / 1_000_000:.1f} MB", flush=True)
+
+    print(f"Downloading the speech models into {voice.model_path(voice.SPEECH).parent} (once, checked by SHA-256)...")
+    voice.download_models(progress)
+    print("Voice notes are ready. Send one to your bot; `agent-bridge voice test <file>` tries a local file.")
 
 
 def _live_pid(lock: Path) -> int | None:
@@ -301,6 +338,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("telegram", help="drive your agents from Telegram (runs in the foreground)")
     p.add_argument("--unpair", action="store_true", help="forget the paired Telegram account")
+    p = sub.add_parser("voice", help="local transcription of Telegram voice notes (whisper.cpp)")
+    p.add_argument("action", choices=["setup", "test"], help="setup: download the model; test: transcribe a file")
+    p.add_argument("file", nargs="?", help="audio file for `test`")
     args = parser.parse_args(argv)
     commands = {
         "install": cmd_install,
@@ -312,6 +352,7 @@ def main(argv: list[str] | None = None) -> None:
         "auto-approve": cmd_auto_approve,
         "notify": cmd_notify,
         "telegram": cmd_telegram,
+        "voice": cmd_voice,
     }
     if args.cmd not in commands:
         from .server import run

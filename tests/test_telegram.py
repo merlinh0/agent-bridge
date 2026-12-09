@@ -141,3 +141,67 @@ def test_unpair_is_refused_while_the_bot_runs(state, capsys):
     (store.STATE / "telegram.pid").write_text("999999999")  # stale: that process is gone
     cli.main(["telegram", "--unpair"])
     assert not (store.STATE / "telegram.json").exists()
+
+
+def test_file_download_never_reveals_the_token_and_caps_the_size(monkeypatch):
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b'{"description": "Not Found"}'))
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    with pytest.raises(telegram.TelegramError) as caught:
+        telegram.http_download(TOKEN)("voice/file_1.oga")
+    assert TOKEN not in str(caught.value) and "404" in str(caught.value)
+
+    class Huge(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout: Huge(b"x" * (telegram.MAX_FILE + 10)))
+    with pytest.raises(telegram.TelegramError, match="larger than the 20 MB"):
+        telegram.http_download(TOKEN)("voice/file_1.oga")
+
+
+def test_voice_reports_what_is_missing(state, monkeypatch):
+    from agent_bridge import voice
+
+    monkeypatch.setattr(voice.shutil, "which", lambda name: None)
+
+    assert voice.find() is None
+    assert [need.split(":")[0] for need in voice.missing()] == ["whisper.cpp", "ffmpeg", "the speech models"]
+
+
+def test_a_download_cut_short_is_refused(monkeypatch):
+    class Short(io.BytesIO):
+        length = 600  # the server announced 1000 bytes and closed after 400
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout: Short(b"x" * 400))
+
+    with pytest.raises(telegram.TelegramError, match="IncompleteRead"):
+        telegram.http_download(TOKEN)("voice/file_1.oga")
+
+
+def test_model_download_rejects_a_truncated_or_altered_file(state, monkeypatch):
+    from agent_bridge import voice
+
+    class Body(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(voice, "MODELS", (voice.Model("m.bin", "https://example.invalid/m.bin", "0" * 64, 10),))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: Body(b"short"))
+
+    with pytest.raises(RuntimeError, match="incomplete or altered"):
+        voice.download_models(lambda *_: None)
+    assert list((store.STATE / "models").iterdir()) == []

@@ -24,6 +24,9 @@
   no `press_keys` or `stop_agent`); `/status`, `/report`, `/diff`, `/screen` and `/to` read or message one agent;
   finished turns are posted with Report / Diff / Screen buttons, stalls with a Screen button. Long polling (no open
   port), one paired account, one running bot at a time, token kept in the macOS Keychain and out of every error.
+- Voice notes on Telegram: transcribed locally with whisper.cpp (`agent-bridge voice setup` downloads the model,
+  `agent-bridge voice test <file>` tries it), echoed back, then handled like typed text. `doctor` reports whether
+  voice notes are ready.
 - `agent-bridge notify on`: an omp hook that shows a desktop notification when a session finishes its turn.
 - Hardened for untrusted tool arguments: validated agent names, confined session files, no shell or option
   parsing of caller text, fail-closed cleanup, `auto_approve` off until the user enables it, nothing typed

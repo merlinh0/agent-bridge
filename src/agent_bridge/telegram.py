@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 API = "https://api.telegram.org"
 KEYCHAIN_SERVICE = "agent-bridge-telegram"
 MAX_TEXT = 4096  # Telegram's limit for one message
+MAX_FILE = 20 * 1024 * 1024  # the largest file the Bot API lets a bot download
 HTTP_TIMEOUT = 30
 
 Transport = Callable[[str, dict], object]  # (method, params) -> the "result" field
@@ -58,23 +59,48 @@ def http_transport(token: str) -> Transport:
         request = urllib.request.Request(
             f"{API}/bot{token}/{method}", data=json.dumps(params).encode(), headers={"Content-Type": "application/json"}
         )
-        timeout = HTTP_TIMEOUT + int(params.get("timeout", 0))  # long polls hold the request open
+        body = _fetch(method, request, HTTP_TIMEOUT + int(params.get("timeout", 0)))  # long polls hold the request open
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                data = json.load(response)
-        except urllib.error.HTTPError as e:
-            raise TelegramError(method, f"HTTP {e.code}: {_description(e.read())}", e.code) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            reason = e.reason if isinstance(e, urllib.error.URLError) else e
-            raise TelegramError(method, f"{type(reason).__name__}: {reason}") from None
-        except (http.client.HTTPException, ValueError) as e:
-            # Only the type: some of these (InvalidURL) quote the request URL, which holds the token.
-            raise TelegramError(method, f"{type(e).__name__} (connection dropped or unreadable response)") from None
+            data = json.loads(body)
+        except ValueError:
+            raise TelegramError(method, "unreadable response") from None
         if not isinstance(data, dict) or not data.get("ok"):
-            raise TelegramError(method, _description(json.dumps(data).encode()))
+            raise TelegramError(method, _description(body))
         return data["result"]
 
     return call
+
+
+def http_download(token: str) -> Callable[[str], bytes]:
+    """Fetch a file `getFile` returned (voice notes). The Bot API serves files up to 20 MB."""
+
+    def fetch(file_path: str) -> bytes:
+        body = _fetch("file download", urllib.request.Request(f"{API}/file/bot{token}/{file_path}"), HTTP_TIMEOUT, MAX_FILE)
+        if len(body) > MAX_FILE:
+            raise TelegramError("file download", "the file is larger than the 20 MB the Bot API serves")
+        return body
+
+    return fetch
+
+
+def _fetch(what: str, request: urllib.request.Request, timeout: float, limit: int = -1) -> bytes:
+    """The response body. Errors never quote the request URL, which holds the token."""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(limit + 1 if limit >= 0 else -1)
+            # A bounded read stops quietly when the connection closes early; a body shorter than the
+            # announced length must not pass for the whole file.
+            if getattr(response, "length", None) and (limit < 0 or len(body) <= limit):
+                raise http.client.IncompleteRead(body)
+            return body
+    except urllib.error.HTTPError as e:
+        raise TelegramError(what, f"HTTP {e.code}: {_description(e.read())}", e.code) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        reason = e.reason if isinstance(e, urllib.error.URLError) else e
+        raise TelegramError(what, f"{type(reason).__name__}: {reason}") from None
+    except (http.client.HTTPException, ValueError) as e:
+        # Only the type: some of these (InvalidURL) quote the request URL.
+        raise TelegramError(what, f"{type(e).__name__} (connection dropped or unreadable response)") from None
 
 
 def _description(body: bytes) -> str:

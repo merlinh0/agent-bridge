@@ -1,6 +1,7 @@
 """Drive the agents from a phone: a Telegram bot in front of the orchestrator.
 
-- Plain text goes to the orchestrator session (orchestrator.py), which plans and starts agents.
+- Plain text, and voice notes transcribed on this machine, go to the orchestrator session
+  (orchestrator.py), which plans and starts agents.
 - Commands read or message one agent directly: /status, /report, /diff, /screen, /to.
 - When an agent finishes its turn the bot posts its report, with buttons for the full report, the
   diff and the screen. When the orchestrator finishes a turn, its reply is posted in full.
@@ -21,13 +22,15 @@ from pathlib import Path
 
 from . import store
 from .agents import BUSY
-from .telegram import TelegramError, Transport, chunks
+from .telegram import MAX_FILE, TelegramError, Transport, chunks
+from .voice import MAX_SECONDS
 
 POLL_SECONDS = 10  # long-poll length; also how often agents' states are checked
 RETRY_SECONDS = 5
 PAIRING_SECONDS = 600
 PAIRING_ATTEMPTS = 5
 REPORT_EXCERPT = 1500
+MAX_VOICE_SECONDS = MAX_SECONDS  # longer notes are refused before download: transcription blocks the poll loop
 ORCHESTRATOR = "orchestrator"
 FATAL_STATUSES = (401, 404)  # the token is wrong or revoked: retrying cannot help
 
@@ -48,6 +51,7 @@ HELP = """Write anything to talk to the orchestrator: give it a goal, approve it
 /screen <agent> – what its tab shows (approvals, dialogs)
 /to <agent> <message> – message one agent directly
 
+Voice notes work too: they are transcribed on the Mac, and you see what was understood.
 You get a message here whenever an agent finishes its turn."""
 
 NOT_PAIRED = "This bot is not paired yet. Send the 6-digit code shown in the terminal where `agent-bridge telegram` runs."
@@ -55,7 +59,7 @@ NOT_PAIRED = "This bot is not paired yet. Send the 6-digit code shown in the ter
 
 @dataclass(frozen=True)
 class Backend:
-    """What the bot can do with the agents. The live one is in `live_backend`; tests pass fakes."""
+    """What the bot can do on this machine. The live one is in `live_backend`; tests pass fakes."""
 
     statuses: Callable[[], list[dict]]
     report: Callable[[str], dict]
@@ -63,10 +67,19 @@ class Backend:
     screen: Callable[[str], str]
     message_agent: Callable[[str, str], str]
     message_orchestrator: Callable[[str], str]
+    download: Callable[[str], bytes]  # a Telegram file path → its bytes
+    transcribe: Callable[[bytes], str]  # a voice note → text; raises RuntimeError naming what is missing
 
 
-def live_backend(server_command: list[str]) -> Backend:
-    from . import agents, orchestrator, server, tern
+def live_backend(server_command: list[str], download: Callable[[str], bytes]) -> Backend:
+    from . import agents, orchestrator, server, tern, voice
+
+    def transcribe(audio: bytes) -> str:
+        # Looked up on each note, so `agent-bridge voice setup` takes effect without restarting the bot.
+        transcriber = voice.find(str(store.read_config().get("voice_language") or "auto"))
+        if transcriber is None:
+            raise RuntimeError("voice notes need local transcription on the Mac: " + "; ".join(voice.missing()))
+        return transcriber(audio)
 
     return Backend(
         statuses=lambda: agents.statuses(None),
@@ -75,6 +88,8 @@ def live_backend(server_command: list[str]) -> Backend:
         screen=lambda name: server.capture_screen(name, lines=40),
         message_agent=lambda name, text: server.send_message(name, text)["delivered"],
         message_orchestrator=lambda text: orchestrator.send(text, server_command),
+        download=download,
+        transcribe=transcribe,
     )
 
 
@@ -196,8 +211,25 @@ class Bridge:
             self._run(action, name)
         elif isinstance(text := message.get("text"), str):
             self._text(text)
+        elif isinstance(media := message.get("voice") or message.get("audio"), dict):
+            self._voice(media)
         else:
-            self.send("Only text messages are supported for now.")
+            self.send("Only text and voice messages are supported.")
+
+    def _voice(self, media: dict) -> None:
+        """Transcribe on this Mac, show the user what was understood, then treat it as typed text."""
+        try:
+            if int(media.get("duration") or 0) > MAX_VOICE_SECONDS:
+                raise RuntimeError(f"this recording is longer than {MAX_VOICE_SECONDS // 60} minutes; split it or type it")
+            if int(media.get("file_size") or 0) > MAX_FILE:
+                raise RuntimeError("this recording is larger than the 20 MB a bot can download")
+            file = self.api("getFile", {"file_id": media["file_id"]})
+            text = self.backend.transcribe(self.backend.download(file["file_path"]))
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
+            self.send(f"⚠ {e}")
+            return
+        self.send(f"🎙 {text}")
+        self._run("orchestrator", text)
 
     def _pair(self, sender: int | None, chat_id: int | None, text: str | None) -> None:
         code = self.pairing_code

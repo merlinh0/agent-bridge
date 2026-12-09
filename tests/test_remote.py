@@ -25,6 +25,8 @@ class FakeApi:
         if method in self.failing:
             raise TelegramError(method, "HTTP 502: Bad Gateway", 502)
         self.calls.append((method, params))
+        if method == "getFile":
+            return {"file_id": params["file_id"], "file_path": f"voice/{params['file_id']}.oga"}
         if method == "getUpdates":
             pending, self.updates = [u for u in self.updates if u["update_id"] >= params["offset"]], []
             return pending
@@ -44,6 +46,8 @@ class FakeAgents:
         self.reports: dict[str, dict] = {}
         self.to_orchestrator: list[str] = []
         self.to_agent: list[tuple[str, str]] = []
+        self.downloaded: list[str] = []
+        self.speech: str | Exception = "ajoute un export CSV"
 
     def backend(self) -> Backend:
         return Backend(
@@ -53,7 +57,15 @@ class FakeAgents:
             screen=lambda name: f"{name} screen",
             message_agent=lambda name, text: self.to_agent.append((name, text)) or "typed into live session",
             message_orchestrator=lambda text: self.to_orchestrator.append(text) or "typed into live session",
+            download=lambda path: self.downloaded.append(path) or b"OggS-audio",
+            transcribe=self._transcribe,
         )
+
+    def _transcribe(self, audio: bytes) -> str:
+        assert audio == b"OggS-audio"
+        if isinstance(self.speech, Exception):
+            raise self.speech
+        return self.speech
 
     def _report(self, name: str) -> dict:
         if name not in self.states:
@@ -200,13 +212,51 @@ def test_buttons_run_the_matching_command(api, agents, settings):
     assert api.sent() == ["fix-cache: 2 files changed"]
 
 
-def test_non_text_messages_get_an_explanation(api, agents, settings):
+def voice_update(update_id: int, **voice: object) -> dict:
+    return {"update_id": update_id, "message": {"from": {"id": ME}, "chat": {"id": ME, "type": "private"}, "voice": voice}}
+
+
+def test_a_voice_note_is_transcribed_echoed_and_sent_to_the_orchestrator(api, agents, settings):
     b = bridge(api, agents, paired(settings))
-    voice = {"update_id": 1, "message": {"from": {"id": ME}, "chat": {"id": ME, "type": "private"}, "voice": {"file_id": "x"}}}
 
-    receive(b, api, voice)
+    receive(b, api, voice_update(1, file_id="AwAD", file_size=12_000, duration=4))
 
-    assert api.sent() == ["Only text messages are supported for now."] and agents.to_orchestrator == []
+    assert ("getFile", {"file_id": "AwAD"}) in api.calls
+    assert agents.downloaded == ["voice/AwAD.oga"]
+    assert api.sent() == ["🎙 ajoute un export CSV", "✓ typed into live session"]
+    assert agents.to_orchestrator == ["ajoute un export CSV"]
+
+
+def test_a_voice_note_that_cannot_be_transcribed_explains_why(api, agents, settings):
+    agents.speech = RuntimeError("voice notes need local transcription on the Mac: whisper.cpp: `brew install whisper-cpp`")
+    b = bridge(api, agents, paired(settings))
+
+    receive(
+        b,
+        api,
+        voice_update(1, file_id="AwAD"),
+        voice_update(2, file_id="big", file_size=25 * 1024 * 1024),
+        voice_update(3, file_id="long", duration=3600),
+    )
+
+    assert api.sent() == [
+        "⚠ voice notes need local transcription on the Mac: whisper.cpp: `brew install whisper-cpp`",
+        "⚠ this recording is larger than the 20 MB a bot can download",
+        "⚠ this recording is longer than 5 minutes; split it or type it",
+    ]
+    assert agents.to_orchestrator == [] and agents.downloaded == ["voice/AwAD.oga"]
+
+
+def test_other_media_get_an_explanation(api, agents, settings):
+    b = bridge(api, agents, paired(settings))
+    sticker = {
+        "update_id": 1,
+        "message": {"from": {"id": ME}, "chat": {"id": ME, "type": "private"}, "sticker": {"file_id": "x"}},
+    }
+
+    receive(b, api, sticker)
+
+    assert api.sent() == ["Only text and voice messages are supported."] and agents.to_orchestrator == []
 
 
 # ---------------------------------------------------------------- notifications

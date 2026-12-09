@@ -185,6 +185,13 @@ What you can do:
 - **Write anything.** The text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies in the chat. The first message starts the orchestrator.
 - **Use commands.** `/status`, `/report <agent>`, `/diff <agent>`, `/screen <agent>` (approvals, dialogs), and `/to <agent> <message>` to talk to one agent directly.
 - **Get notified.** When an agent finishes its turn, the bot posts its report with **Report**, **Diff** and **Screen** buttons. A stalled agent gets one warning.
+- **Speak.** A voice note is transcribed on your Mac with [whisper.cpp](https://github.com/ggml-org/whisper.cpp): the recording never leaves the machine. The bot shows what it understood (🎙 …), then treats it as typed text. One-time setup:
+  ```sh
+  brew install whisper-cpp ffmpeg
+  agent-bridge voice setup          # downloads the speech models (~575 MB, SHA-256 checked) into ~/.agent-bridge/models
+  agent-bridge voice test note.ogg  # optional: transcribe a local file
+  ```
+  Notes up to 5 minutes; silence is skipped. The language is detected automatically. To force one, set `"voice_language": "fr"` in `~/.agent-bridge/config.json`.
 
 Security:
 
@@ -197,7 +204,7 @@ Security:
 - **One bot at a time.** `--unpair` refuses to run while the bot is running.
 - **The token stays secret.** Its format is checked before use, and it never appears in logs or errors.
 - `auto_approve` keeps its terminal-only switch.
-- Only text messages are supported for now.
+- Text and voice messages are supported; other media get a short explanation.
 
 ## Configuration
 
