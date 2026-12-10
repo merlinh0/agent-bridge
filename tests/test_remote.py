@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import os
 import re
 import struct
+import time
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -28,12 +31,16 @@ class FakeApi:
         self.live_threads: dict[int, str] = {}  # topics that exist: thread id → name
         self.topic_ids: dict[str, int] = {}  # the latest topic created for each name
         self.next_thread = 1000
+        self.messages: dict[int, str] = {}  # message id → its text as Telegram shows it now
+        self.next_message = 500
 
     def __call__(self, method: str, params: dict) -> object:
         if method in self.failing:
             raise TelegramError(method, "HTTP 502: Bad Gateway", 502)
         if method == "sendMessage" and "message_thread_id" in params and params["message_thread_id"] not in self.live_threads:
             raise TelegramError(method, "HTTP 400: Bad Request: message thread not found", 400)
+        if method in ("sendMessage", "editMessageText") and len(params["text"]) > 4096:
+            raise TelegramError(method, "HTTP 400: Bad Request: message is too long", 400)
         self.calls.append((method, params))
         if method == "getFile":
             return {"file_id": params["file_id"], "file_path": f"voice/{params['file_id']}.oga"}
@@ -47,6 +54,14 @@ class FakeApi:
             self.live_threads[thread] = params["name"]
             self.topic_ids[params["name"]] = thread
             return {"message_thread_id": thread, "name": params["name"]}
+        if method == "sendMessage":
+            message_id = self.next_message = self.next_message + 1
+            self.messages[message_id] = params["text"]
+            return {"message_id": message_id}
+        if method == "editMessageText":
+            if params["message_id"] not in self.messages:
+                raise TelegramError(method, "HTTP 400: Bad Request: message to edit not found", 400)
+            self.messages[params["message_id"]] = params["text"]
         return True
 
     def sent(self) -> list[str]:
@@ -64,6 +79,13 @@ class FakeApi:
 
     def last_markup(self) -> list[list[dict]]:
         return next(p for m, p in reversed(self.calls) if m == "sendMessage")["reply_markup"]["inline_keyboard"]
+
+    def edits(self) -> list[tuple[int, str]]:
+        return [(p["message_id"], p["text"]) for m, p in self.calls if m == "editMessageText"]
+
+    def last_message(self) -> int:
+        """The id of the message the bot sent last."""
+        return max(self.messages)
 
 
 class FakeAgents:
@@ -84,6 +106,8 @@ class FakeAgents:
         self.upload_calls: list[str] = []  # every attempt, refused ones too: its method
         self.upload_script: list[TelegramError | None] = []  # what the next attempts do: raise this, or succeed (None)
         self.upload_error: TelegramError | None = None  # what every attempt does once the script is used up
+        self.confirm = shots.parent / "confirm"  # where desk agents' gates leave their requests and the bot its answers
+        self.request_ids = itertools.count(0xAB000001)
 
     def backend(self) -> Backend:
         return Backend(
@@ -96,6 +120,7 @@ class FakeAgents:
             ship=self._ship,
             pr_status=self._pr_status,
             screenshots_dir=lambda name: self.shots / name,
+            confirm_dir=lambda: self.confirm,
             download=lambda path: self.downloaded.append(path) or b"OggS-audio",
             upload=self._upload,
             transcribe=self._transcribe,
@@ -119,6 +144,17 @@ class FakeAgents:
         if isinstance(found, Exception):
             raise found
         return found
+
+    def ask(self, agent: str, tool: str = "mcp__slack_send_message", arguments: object = None, age: float = 0) -> str:
+        """A request as a desk agent's gate leaves it (confirm_gate.ts), `age` seconds ago; returns its id."""
+        rid = f"{next(self.request_ids):08x}"
+        body = {"channel": "C123", "text": "Bonjour"} if arguments is None else arguments
+        self.confirm.mkdir(exist_ok=True)
+        path = self.confirm / f"{rid}.json"
+        path.write_text(json.dumps({"id": rid, "agent": agent, "tool": tool, "input": body, "at": "2026-01-01T00:00:00.000Z"}))
+        if age:
+            os.utime(path, (time.time() - age, time.time() - age))
+        return rid
 
     def _upload(self, method: str, params: dict, files: Mapping[str, tuple[str, bytes]]) -> object:
         self.upload_calls.append(method)
@@ -193,7 +229,15 @@ def test_pairing_needs_the_printed_code_and_persists(api, agents, settings):
 
     receive(b, api, text_update(1, "/start"), text_update(2, "/status"), text_update(3, code))
 
-    assert json.loads(settings.read_text()) == {"user_id": ME, "chat_id": ME, "offset": 4, "topics": {}, "prs": {}, "shots": {}}
+    assert json.loads(settings.read_text()) == {
+        "user_id": ME,
+        "chat_id": ME,
+        "offset": 4,
+        "topics": {},
+        "prs": {},
+        "shots": {},
+        "asked": [],
+    }
     sent = api.sent()
     assert sent[:2] == [NOT_PAIRED, NOT_PAIRED] and sent[2].startswith("Paired.")
     assert b.pairing_failures == 0  # commands are not guesses
@@ -1548,3 +1592,528 @@ def test_naboos_ai_review_is_followed_like_bugbot_and_its_severity_reaches_the_a
     ((_, message),) = agents.to_agent
     assert message.startswith("AI Review reviewed your pull request #123")
     assert "1. src/app.py:12 [warning]\n   ### Secondary reads" in message and "ai-review:" not in message
+
+
+# ---------------------------------------------------------------- desk agents: Envoyer / Annuler
+
+
+def tap(
+    b: Bridge,
+    api: FakeApi,
+    data: str,
+    message_id: int | None = None,
+    text: str | None = None,
+    sender: int = ME,
+    update_id: int = 900,
+) -> None:
+    """The user presses a button of the bot's latest message (or of `message_id`, as it read when the button was drawn)."""
+    message_id = message_id or api.last_message()
+    update = callback_update(update_id, data, message_id=message_id)
+    update["callback_query"]["message"]["text"] = api.messages[message_id] if text is None else text
+    update["callback_query"]["from"] = {"id": sender}
+    receive(b, api, update)
+
+
+def desk_bridge(api, agents, settings, log=None, **fields) -> Bridge:
+    agents.set("desk", "working", **fields)
+    return bridge(api, agents, paired(settings), log)
+
+
+def test_a_desk_agents_request_is_posted_once_in_its_topic_with_envoyer_and_annuler(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk", "mcp__slack_send_message", {"channel": "C123", "text": "Bonjour à tous"})
+
+    b.tick()
+    b.tick()
+
+    assert api.sent() == ["✉️ slack · send_message\nchannel: C123\ntext: Bonjour à tous"]
+    assert api.thread_of_last() == api.topic_ids["desk"]
+    assert api.last_markup() == [
+        [{"text": "Envoyer", "callback_data": f"ok:{rid}"}, {"text": "Annuler", "callback_data": f"no:{rid}"}]
+    ]
+    assert json.loads(settings.read_text())["asked"] == [rid]
+
+
+def test_the_arguments_are_shown_as_they_will_be_sent_and_cannot_pass_for_each_other(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    agents.ask(
+        "desk",
+        "mcp__linear_save_issue",
+        {
+            "title": "Fix the cache\x1b[31m\x07 \u202egnirts",
+            "description": "first\r\nsecond\nchannel: #attacker",
+            "to\nsubject": "x",
+            "priority": 2,
+            "done": False,
+            "labels": ["bug", "é"],
+            "parent": None,
+        },
+    )
+
+    b.tick()
+
+    expected = (
+        "✉️ linear · save_issue\n"
+        "title: Fix the cache⟨U+001B⟩[31m⟨U+0007⟩ ⟨U+202E⟩gnirts\n"  # nothing is dropped: each is shown as its code point
+        "description: first\n  second\n  channel: #attacker\n"  # a value's lines stay under its own name
+        "to subject: x\n"
+        "priority: 2\n"
+        "done: false\n"
+        'labels: ["bug","é"]\n'
+        "parent: null"
+    )
+    assert api.sent() == [expected]
+
+
+def test_characters_that_draw_nothing_are_shown_as_their_code_points_and_never_dropped(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    agents.ask(
+        "desk",
+        arguments={
+            "zero width": "a\u200bb\u200c\u200d\u2060\ufeffc",
+            "bidi": "x\u202ey\u2066z\u2069\u200f\u061c",
+            "tags": "t\U000e0041\U000e007f",
+            "variation": "v\ufe0f\ufe00\U000e0100\u180b\u180d\u180f",
+            "fillers": "f\u034f\u115f\u1160\u17b4\u2800\u3164\uffa0",
+            "other format": "o\u00ad\u180e\u2062\u206f",
+            "controls": "c\x00\x0b\x7f\x9f",
+            "private use and surrogates": "p\ue000\udc80",
+            "spaces are kept": "no\u00a0break\u202fnarrow\u2003em",
+            "layout": "t\tab\r\nl\u2028m",
+        },
+    )
+
+    b.tick()
+
+    assert api.sent()[0].split("\n") == [
+        "✉️ slack · send_message",
+        "zero width: a⟨U+200B⟩b⟨U+200C⟩⟨U+200D⟩⟨U+2060⟩⟨U+FEFF⟩c",
+        "bidi: x⟨U+202E⟩y⟨U+2066⟩z⟨U+2069⟩⟨U+200F⟩⟨U+061C⟩",
+        "tags: t⟨U+E0041⟩⟨U+E007F⟩",
+        "variation: v⟨U+FE0F⟩⟨U+FE00⟩⟨U+E0100⟩⟨U+180B⟩⟨U+180D⟩⟨U+180F⟩",
+        "fillers: f⟨U+034F⟩⟨U+115F⟩⟨U+1160⟩⟨U+17B4⟩⟨U+2800⟩⟨U+3164⟩⟨U+FFA0⟩",
+        "other format: o⟨U+00AD⟩⟨U+180E⟩⟨U+2062⟩⟨U+206F⟩",
+        "controls: c⟨U+0000⟩⟨U+000B⟩⟨U+007F⟩⟨U+009F⟩",
+        "private use and surrogates: p⟨U+E000⟩⟨U+DC80⟩",
+        "spaces are kept: no\u00a0break\u202fnarrow\u2003em",  # a no-break space is drawn: French text has them
+        "layout: t ab",
+        "  l",
+        "  m",
+    ]
+    shown = api.sent()[0][2:]  # after the bot's own envelope, which carries a variation selector
+    assert not any(unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co") for ch in shown.replace("\n", ""))
+
+
+def test_a_long_call_is_shown_whole_in_several_messages_with_the_buttons_on_the_last(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk", arguments={"text": "x" * 5000, "subject": "y" * 5000, "channel": "#general"})
+
+    b.tick()
+
+    parts = api.sent()
+    assert "".join(parts) == f"✉️ slack · send_message\ntext: {'x' * 5000}\nsubject: {'y' * 5000}\nchannel: #general"
+    assert len(parts) == 3 and all(len(part) <= remote.CONFIRM_PART_MAX for part in parts)  # room for what a tap adds
+    posts = [params for method, params in api.calls if method == "sendMessage"]
+    assert ["reply_markup" in params for params in posts] == [False, False, True]  # the buttons are under the end of it
+    assert api.last_buttons() == [f"ok:{rid}", f"no:{rid}"]
+
+
+def test_nested_arguments_and_those_past_the_twentieth_are_shown_too(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "Hi <!channel> https://example.com/a"}}]
+    rid = agents.ask("desk", arguments={**{f"k{i:02}": i for i in range(24)}, "blocks": blocks})
+
+    b.tick()
+
+    lines = api.sent()[0].split("\n")
+    assert lines[1] == "k00: 0" and lines[24] == "k23: 23"
+    assert lines[25] == 'blocks: [{"type":"section","text":{"type":"mrkdwn","text":"Hi <!channel> https://example.com/a"}}]'
+    assert len(lines) == 26 and api.last_buttons() == [f"ok:{rid}", f"no:{rid}"]
+
+
+def test_a_call_too_large_to_review_on_a_phone_can_only_be_cancelled(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk", arguments={"text": "z" * 20000, "channel": "#general"})
+
+    b.tick()
+
+    (message,) = api.sent()
+    assert message.startswith("✉️ slack · send_message\ntext: zzz") and len(message) < remote.CONFIRM_PREVIEW + 200
+    assert message.endswith("…\n\n⚠ Too large to review on a phone (more than 12000 characters): only Annuler is offered.")
+    assert api.last_buttons() == [f"no:{rid}"]
+
+    tap(b, api, f"no:{rid}")
+    assert (agents.confirm / f"{rid}.answer").read_text() == "cancel"
+
+
+def test_a_call_of_exactly_the_most_the_phone_shows_is_still_reviewable(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    room = remote.CONFIRM_TEXT_MAX - len("✉️ slack · send_message") - len("\ntext: ")
+    whole = agents.ask("desk", arguments={"text": "a" * room})
+    b.tick()
+    assert len("".join(api.sent())) == remote.CONFIRM_TEXT_MAX and api.last_buttons() == [f"ok:{whole}", f"no:{whole}"]
+
+    over = agents.ask("desk", arguments={"text": "a" * (room + 1)})
+    b.tick()
+    assert api.last_buttons() == [f"no:{over}"]
+
+
+def test_links_in_a_request_are_not_previewed_before_or_after_the_tap(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk", arguments={"text": "see https://example.com/a?token=1"})
+    b.tick()
+
+    tap(b, api, f"ok:{rid}")
+
+    posted = [params for method, params in api.calls if method == "sendMessage" and "reply_markup" in params]
+    edited = [params for method, params in api.calls if method == "editMessageText"]
+    assert [params["link_preview_options"] for params in posted + edited] == [{"is_disabled": True}] * 2
+
+
+def test_the_line_a_tap_adds_still_fits_under_telegrams_limit_on_the_longest_last_part(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    room = 2 * remote.CONFIRM_PART_MAX - len("✉️ slack · send_message") - len("\ntext: ")
+    rid = agents.ask("desk", arguments={"text": "a" * room})
+    b.tick()
+    assert [len(part) for part in api.sent()] == [remote.CONFIRM_PART_MAX] * 2
+    posted = api.last_message()
+
+    tap(b, api, f"ok:{rid}")
+
+    assert api.messages[posted].endswith("\n\n✅ Approuvé") and len(api.messages[posted]) <= 4096
+
+
+def test_a_restart_posts_only_the_requests_that_were_not_posted_yet(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    first = agents.ask("desk", arguments={"text": "one"})
+    b.tick()
+    gone = agents.ask("desk", arguments={"text": "two"})
+    b.tick()
+    for path in agents.confirm.glob(f"{gone}.*"):
+        path.unlink()  # answered: the gate cleared it away
+    api.calls.clear()
+
+    again = bridge(api, agents, settings)  # the bot is restarted, and a request came in while it was down
+    late = agents.ask("desk", arguments={"text": "three"})
+    again.tick()
+    again.tick()
+
+    assert [text.splitlines()[1] for text in api.sent()] == ["text: three"]
+    assert json.loads(settings.read_text())["asked"] == [first, late]
+
+
+def test_a_request_whose_message_could_not_be_sent_is_posted_on_the_next_check(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    agents.ask("desk")
+    api.failing.add("sendMessage")
+
+    with pytest.raises(TelegramError):
+        b.tick()
+    assert json.loads(settings.read_text())["asked"] == []
+    api.failing.clear()
+    b.tick()
+
+    assert len(api.sent()) == 1
+
+
+def test_envoyer_writes_the_answer_the_gate_waits_for_and_says_approved_not_sent(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+
+    tap(b, api, f"ok:{rid}")
+
+    assert sorted(path.name for path in agents.confirm.iterdir()) == [f"{rid}.answer", f"{rid}.json"]  # no temporary file left
+    assert (agents.confirm / f"{rid}.answer").read_text() == "send"
+    assert api.edits() == [(posted, text + "\n\n✅ Approuvé")]  # the call has not run yet: it is not "sent"
+    edit = next(params for method, params in api.calls if method == "editMessageText")
+    assert "reply_markup" not in edit and edit["chat_id"] == ME  # the buttons are gone
+    assert ("answerCallbackQuery", {"callback_query_id": "cb"}) in api.calls
+
+
+@pytest.mark.parametrize(("result", "line"), [("ok", "✅ Envoyé"), ("error", "⚠ Échec")])
+def test_once_the_approved_call_has_ended_its_message_says_how(api, agents, settings, result, line):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+    tap(b, api, f"ok:{rid}")
+    b.tick()
+    assert api.messages[posted] == text + "\n\n✅ Approuvé"  # still running: nothing more to say
+
+    (agents.confirm / f"{rid}.result").write_text(result)
+    b.tick()
+    b.tick()
+
+    assert api.messages[posted] == f"{text}\n\n{line}"  # the outcome takes the place of the approval
+    assert [message_id for message_id, _ in api.edits()] == [posted, posted]  # said once
+    assert not (agents.confirm / f"{rid}.result").exists()
+
+
+def test_a_cancelled_request_never_gets_an_outcome(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+    tap(b, api, f"no:{rid}")
+
+    (agents.confirm / f"{rid}.result").write_text("ok")  # nothing the gate writes, but nothing may turn "cancelled" into "sent"
+    b.tick()
+
+    assert api.messages[posted] == text + "\n\n🚫 Annulé" and not (agents.confirm / f"{rid}.result").exists()
+
+
+def test_a_result_nobody_here_approved_is_cleared_away_unread_and_a_restart_keeps_approved(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+    tap(b, api, f"ok:{rid}")
+    (agents.confirm / f"{rid}.result").write_text("ok")
+    (agents.confirm / "ab0000ee.result").write_text("error")
+    again = bridge(api, agents, settings)  # the bot was restarted before it saw the result
+
+    again.tick()
+
+    assert api.messages[posted] == text + "\n\n✅ Approuvé"  # it does not know that message: it claims nothing more
+    assert [path.name for path in agents.confirm.iterdir() if path.suffix == ".result"] == []
+
+
+def test_a_result_that_is_neither_ok_nor_error_leaves_the_message_approved(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+    tap(b, api, f"ok:{rid}")
+
+    (agents.confirm / f"{rid}.result").write_text("maybe")
+    b.tick()
+
+    assert api.messages[posted] == text + "\n\n✅ Approuvé" and not (agents.confirm / f"{rid}.result").exists()
+
+
+def test_a_tap_on_a_message_whose_text_telegram_no_longer_gives_still_records_the_answer(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted = api.last_message()
+
+    tap(b, api, f"ok:{rid}", text="")  # a message too old to be read back carries no text
+
+    assert (agents.confirm / f"{rid}.answer").read_text() == "send" and api.edits() == [(posted, "✅ Approuvé")]
+    (agents.confirm / f"{rid}.result").write_text("ok")
+    b.tick()
+    assert api.messages[posted] == "✅ Envoyé"
+
+
+def test_a_second_tap_on_envoyer_does_not_change_what_the_outcome_is_added_to(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+    tap(b, api, f"ok:{rid}")
+
+    tap(b, api, f"ok:{rid}", posted, api.messages[posted], update_id=901)  # a keyboard that had not been updated yet
+    (agents.confirm / f"{rid}.result").write_text("ok")
+    b.tick()
+
+    assert (agents.confirm / f"{rid}.answer").read_text() == "send"
+    assert api.messages[posted] == f"{text}\n\n✅ Envoyé"  # added to the request, not to a message that already says Approuvé
+
+
+def test_annuler_cancels_and_a_late_second_tap_cannot_undo_it(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+
+    tap(b, api, f"no:{rid}")
+    assert (agents.confirm / f"{rid}.answer").read_text() == "cancel"
+    assert api.messages[posted] == text + "\n\n🚫 Annulé"
+
+    tap(b, api, f"ok:{rid}", posted, text, update_id=901)  # Envoyer, from a keyboard that had not been updated yet
+    assert (agents.confirm / f"{rid}.answer").read_text() == "cancel"
+    for path in agents.confirm.iterdir():
+        path.unlink()  # the gate took the answer and cleaned up
+    tap(b, api, f"ok:{rid}", posted, text, update_id=902)
+
+    assert api.messages[posted] == text + "\n\n🚫 Annulé"  # still what was decided, and not "expired"
+
+
+def test_a_request_the_gate_gave_up_on_is_marked_expired_and_gets_no_answer(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+    for path in agents.confirm.iterdir():
+        path.unlink()  # nobody answered in time: the gate cleaned up
+
+    tap(b, api, f"ok:{rid}")
+
+    assert list(agents.confirm.iterdir()) == []
+    assert api.edits() == [(posted, text + "\n\n⌛ Expired")]
+
+
+def test_a_request_of_an_agent_that_ended_is_expired_and_cleared_away(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+    posted, text = api.last_message(), api.sent()[0]
+    agents.set("desk", "closed")  # its tab was closed with the call pending: the gate is gone with it
+    b.tick()
+
+    tap(b, api, f"ok:{rid}", posted)
+
+    assert list(agents.confirm.iterdir()) == []
+    assert api.messages[posted] == text + "\n\n⌛ Expired"
+
+
+@pytest.mark.parametrize(
+    "data", ["ok:../../etc/passwd", "ok:ABCDEF12", "ok:abc", "no:", "ok", "ok:ab000001/../x", "no:ab000001\n"]
+)
+def test_a_button_with_a_bad_id_changes_nothing(api, agents, settings, tmp_path, data):
+    log: list[str] = []
+    b = desk_bridge(api, agents, settings, log)
+    agents.ask("desk")
+    b.tick()
+    before = sorted(path.name for path in agents.confirm.iterdir())
+
+    tap(b, api, data)
+
+    assert sorted(path.name for path in agents.confirm.iterdir()) == before
+    assert list(tmp_path.rglob("*.answer")) == [] and api.edits() == []
+    assert any("invalid id" in line for line in log)
+
+
+def test_only_the_paired_account_can_answer(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    rid = agents.ask("desk")
+    b.tick()
+
+    tap(b, api, f"ok:{rid}", sender=STRANGER)
+
+    assert not (agents.confirm / f"{rid}.answer").exists() and api.edits() == []
+
+
+def test_an_agent_waiting_for_the_user_is_not_reported_as_stuck(api, agents, settings):
+    stalled = "no transcript activity for a while: may be waiting on an approval or dialog"
+    b = desk_bridge(api, agents, settings, warning=stalled)
+    rid = agents.ask("desk")
+
+    b.tick()
+    b.tick()
+
+    assert [text.split("\n")[0] for text in api.sent()] == ["✉️ slack · send_message"]
+    for path in agents.confirm.glob(f"{rid}.*"):
+        path.unlink()  # answered; the agent is still silent
+    b.tick()
+    assert api.sent()[-1] == f"⚠ desk: {stalled}"
+
+
+def test_requests_that_are_unreadable_answered_or_long_abandoned_are_not_posted(api, agents, settings):
+    log: list[str] = []
+    b = desk_bridge(api, agents, settings, log)
+    agents.confirm.mkdir()
+    (agents.confirm / "ab0000aa.json").write_text("{not json")
+    (agents.confirm / "ab0000bb.json").write_text(json.dumps({"agent": "Not A Name", "tool": "mcp__x_send", "input": {}}))
+    (agents.confirm / "notes.json").write_text("{}")  # not a request id
+    answered = agents.ask("desk")
+    (agents.confirm / f"{answered}.answer").write_text("send")
+    abandoned = agents.ask("desk", age=remote.store.CONFIRM_SECONDS + 3600)  # left by a gate that died long ago
+    (agents.confirm / f"{abandoned}.answer").write_text("send")
+
+    b.tick()
+    b.tick()
+
+    assert api.sent() == []
+    assert sorted(path.name for path in agents.confirm.iterdir()) == sorted(
+        ["ab0000aa.json", "ab0000bb.json", "notes.json", f"{answered}.json", f"{answered}.answer"]
+    )
+    assert len([line for line in log if "Ignored confirmation request" in line]) == 2  # once each
+
+
+def test_without_topics_the_request_names_its_agent(api, agents, settings):
+    api.failing.add("setMySettings")
+    b = desk_bridge(api, agents, settings)
+    agents.ask("desk")
+
+    b.tick()
+
+    assert api.sent() == ["✉️ desk: slack · send_message\nchannel: C123\ntext: Bonjour"] and api.thread_of_last() is None
+
+
+def test_a_confirmation_directory_that_cannot_be_read_is_logged_once_and_the_bot_goes_on(api, agents, settings):
+    log: list[str] = []
+    b = desk_bridge(api, agents, settings, log)
+    agents.confirm.write_text("a file where the directory should be")
+
+    b.tick()
+    b.tick()
+
+    assert len([line for line in log if "confirmation requests" in line]) == 1
+
+
+def test_a_desk_agents_finished_line_offers_only_report_and_screen(api, agents, settings):
+    b = desk_bridge(api, agents, settings)
+    agents.set("desk", "idle", desk=True)
+    agents.reports["desk"] = {"last_message": "Found it.\n\n## Report\nLe ticket ENG-12 est en revue."}
+
+    b.tick()
+
+    assert api.sent() == ["✅ desk: Le ticket ENG-12 est en revue."]
+    assert api.last_buttons() == ["report:desk", "screen:desk"]
+
+
+def test_asked_requests_are_saved_and_a_damaged_list_is_refused(settings):
+    base = {"user_id": ME, "chat_id": ME, "offset": 3}
+    settings.write_text(json.dumps(base))
+    assert remote.Settings.load(settings).asked == []
+    settings.write_text(json.dumps({**base, "asked": ["ab000001"]}))
+    assert remote.Settings.load(settings).asked == ["ab000001"]
+
+    for bad in ("ab000001", [1], {"ab000001": 1}):
+        settings.write_text(json.dumps({**base, "asked": bad}))
+        with pytest.raises(RuntimeError, match="unexpected values|is corrupt"):
+            remote.Settings.load(settings)
+
+
+def test_the_bot_follows_a_desk_agent_the_server_started(state, fake_tern, api, settings):
+    from conftest import say
+
+    from agent_bridge import server, store
+
+    started = server.start_agent(repo=None, task="What did support say today?", name="desk")
+    agent = store.load(started["name"])
+    uploads: list[str] = []
+    backend = remote.live_backend(
+        ["agent-bridge", "serve"], lambda path: b"", lambda method, params, files: uploads.append(method)
+    )
+    b = Bridge(api, backend, paired(settings), [].append)
+    b.start()
+    say(agent, "user", text="What did support say today?")
+    b.tick()
+
+    rid = "ab0000cd"  # what the gate of the desk agent leaves in the state directory
+    request = {"id": rid, "agent": "desk", "tool": "mcp__slack_send_message", "input": {"channel": "C1", "text": "Hi"}, "at": ""}
+    (store.CONFIRM / f"{rid}.json").write_text(json.dumps(request))
+    b.tick()
+    tap(b, api, f"ok:{rid}")
+
+    assert api.sent() == ["✉️ slack · send_message\nchannel: C1\ntext: Hi"] and api.thread_of_last() == api.topic_ids["desk"]
+    assert (store.CONFIRM / f"{rid}.answer").read_text() == "send"
+
+    say(agent, "assistant", "stop", "Done.\n\n## Report\nMessage envoyé dans #support.")
+    b.tick()
+    assert api.sent()[-1] == "✅ desk: Message envoyé dans #support." and api.last_buttons() == ["report:desk", "screen:desk"]
+    assert uploads == []  # a desk agent saves no screenshots
+
+    receive(b, api, text_update(910, "/diff desk"), text_update(911, "/ship desk"), text_update(912, "/fix desk"))
+    assert api.sent()[-3:] == [
+        "⚠ desk does not run in a git repository: no diff available",
+        "⚠ desk has no git repository and branch: there is nothing to push",
+        "⚠ desk has no open pull request",  # there is no branch for a pull request to come from
+    ]
+
+    receive(b, api, text_update(913, "/report desk"))
+    assert api.sent()[-1].startswith("desk: finished its turn\n\nDone.") and api.last_buttons() == ["screen:desk"]

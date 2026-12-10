@@ -58,3 +58,24 @@
   errors never contain the bot token. What Telegram would not take as a photo (over 10 MB, or too big or too long a
   shape) is named in a warning, and a photo it refuses does not sink the others of its album. The directory and its
   files are opened without following links.
+- Desk agents: `start_agent(repo=None)` starts an omp agent with no repository, for the MCP servers you configured
+  (Slack, Linear, HubSpot, …) and web search, with four built-in tools (`read`, `grep`, `glob`, `web_search`) and no
+  shell. `confirm_gate.ts`, an omp extension, judges every call. An MCP tool runs at once only when omp's own
+  description of it says it does not write (read-only hint not `false`) and its name starts with a read verb (or is
+  HubSpot's `tool_guidance`); an unknown first word, a read that goes on to write (`get_or_insert_row`) and a name
+  with no description to go by ask.
+  Every other MCP call waits until you tap **Envoyer** in Telegram, and so does a `read`, `grep` or `glob` of a web
+  address or any other non-local target. Any other tool is refused, omp's `report_issue` (Auto-QA upload) included,
+  which is also switched off. A web search runs at once, and its query leaves the machine.
+- The bot posts the whole call in the agent's topic with Envoyer / Annuler buttons: nothing is cut (long calls come
+  as several messages, the buttons under the last), nested arguments and those past the twentieth included. Over
+  12 000 characters only Annuler is offered. Characters that draw nothing (zero-width, bidirectional, tag, variation
+  selector, controls) show as `⟨U+XXXX⟩`, and links are not previewed. The message says ✅ Approuvé or 🚫 Annulé at your
+  tap, then ✅ Envoyé or ⚠ Échec once the call has ended (the gate records it in `<id>.result`), or ⌛ Expired. A
+  cancelled call is not retried; no answer in 30 minutes, a stopped bot or any error refuses the call.
+- A desk agent gets its task only once its gate has loaded: the task is typed into the tab after the gate wrote
+  `<agent>.ready`, never put on the command line, and a gate that does not load within 30 seconds closes the tab and
+  fails `start_agent`. A message to a running desk agent is typed only when that file belongs to the process in the
+  tab; otherwise the session is resumed in a new tab first.
+- The orchestrator sends anything outside a repository (Slack, Linear, HubSpot, the web) to one desk agent named
+  `desk`. Node tests for the gate run in CI (`node --test tests/ts/*.test.ts`).

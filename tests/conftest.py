@@ -69,6 +69,7 @@ def state(tmp_path, monkeypatch):
         ("WORKTREES", root / "worktrees"),
         ("SESSIONS", root / "sessions"),
         ("SCREENSHOTS", root / "screenshots"),
+        ("CONFIRM", root / "confirm"),
         ("CONFIG", root / "config.json"),
     ):
         monkeypatch.setattr(store, name, value)
@@ -77,6 +78,9 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setattr(Models, "omp_roles", lambda self: {})  # never the developer's own omp config
     monkeypatch.setattr(accounts, "account_for", lambda repo: None)  # nor their git identity or gh logins
     monkeypatch.setattr(server, "RESTART_GRACE_SECONDS", 0)
+    monkeypatch.setattr(server, "GATE_READY_SECONDS", 0.3)  # a desk agent's gate says it has loaded at once, or never
+    monkeypatch.setattr(server, "GATE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(server, "GATE_SETTLE_SECONDS", 0)
     monkeypatch.setattr(checkouts, "BACKEND", "worktree")  # CI has no ovnfs; its own calls are checked live
     store.ensure_dirs()
     return root
@@ -99,10 +103,12 @@ class FakeTern:
     def __init__(self) -> None:
         self.blocks: dict[int, dict] = {}
         self.programs: dict[int, str] = {}
+        self.pids: dict[int, int] = {}
         self.spawned: list[list[str]] = []
         self.submitted: list[tuple[int, str]] = []
         self.pressed: list[tuple[int, list[str]]] = []
         self.closed: list[int] = []
+        self.gate = True  # a desk agent's confirm_gate.ts loads; False: omp starts without it, as it does when it fails to
         self._next = 100
 
     def add(self, program: str, **fields) -> int:
@@ -110,6 +116,7 @@ class FakeTern:
         block = self._next
         self.blocks[block] = {"id": block, "live": True, "exited": None, "session": "s", "window": "", "cwd": "/", **fields}
         self.programs[block] = program
+        self.pids[block] = 40000 + block
         return block
 
     def scan(self) -> dict[int, dict]:
@@ -117,10 +124,25 @@ class FakeTern:
 
     def spawn_tab(self, session, cwd, argv, title) -> int:
         self.spawned.append(argv)
-        return self.add(Path(argv[0]).name, cwd=str(cwd))
+        command, env = list(argv), {}
+        if Path(command[0]).name == "env":  # `env NAME=value … program`: the program is what runs, with those variables
+            command.pop(0)
+            while "=" in command[0]:
+                name, _, value = command.pop(0).partition("=")
+                env[name] = value
+        block = self.add(Path(command[0]).name, cwd=str(cwd))
+        if self.gate and "-e" in command and command[command.index("-e") + 1].endswith("confirm_gate.ts"):
+            # What the gate does once omp has loaded it: say that the session started, with the pid of the process it is in.
+            agent = env["AGENT_BRIDGE_AGENT"]
+            ready = {"agent": agent, "pid": self.pids[block], "at": "2026-01-01T00:00:00.000Z"}
+            (Path(env["AGENT_BRIDGE_CONFIRM_DIR"]) / f"{agent}.ready").write_text(json.dumps(ready))
+        return block
 
     def foreground(self, block, window) -> list[str]:
         return [self.programs[block]] if block in self.programs else []
+
+    def foreground_pid(self, block, window) -> int | None:
+        return self.pids.get(block) if block in self.blocks else None
 
     def submit(self, block, window, text) -> None:
         self.submitted.append((block, text))
@@ -136,7 +158,7 @@ class FakeTern:
 @pytest.fixture
 def fake_tern(monkeypatch):
     fake = FakeTern()
-    for name in ("scan", "spawn_tab", "foreground", "submit", "press", "close"):
+    for name in ("scan", "spawn_tab", "foreground", "foreground_pid", "submit", "press", "close"):
         monkeypatch.setattr(tern, name, getattr(fake, name))
     monkeypatch.setattr(server, "OMP", "/usr/local/bin/omp")
     monkeypatch.setattr(server, "CLAUDE", "/usr/local/bin/claude")

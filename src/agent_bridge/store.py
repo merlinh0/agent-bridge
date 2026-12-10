@@ -18,6 +18,8 @@ TASKS = STATE / "tasks"
 WORKTREES = STATE / "worktrees"
 SESSIONS = STATE / "sessions"
 SCREENSHOTS = STATE / "screenshots"  # one directory per agent, outside its checkout: never committed
+CONFIRM = STATE / "confirm"  # what desk agents ask the user on the phone (<id>.json, .answer, .result) and <agent>.ready
+CONFIRM_SECONDS = 1800  # how long a desk agent's call waits for Envoyer or Annuler before it is refused
 CONFIG = STATE / "config.json"
 
 # Agent names become file names, directory names and git branch names.
@@ -30,18 +32,17 @@ def ensure_dirs() -> None:
     """Create the state tree, private to the user: it holds prompts, transcripts and source code."""
     STATE.mkdir(parents=True, exist_ok=True)
     STATE.chmod(0o700)
-    for d in (TASKS, WORKTREES, SESSIONS, SCREENSHOTS):
+    for d in (TASKS, WORKTREES, SESSIONS, SCREENSHOTS, CONFIRM):
         d.mkdir(exist_ok=True)
 
 
-def write_json(path: Path, data: object) -> None:
-    """Atomically replace `path`. Keeps the file's current permissions, or 0600 for a new file."""
+def write_text(path: Path, text: str) -> None:
+    """Atomically replace `path` with `text`. Keeps the file's current permissions, or 0600 for a new file."""
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-            f.write("\n")
+            f.write(text)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
@@ -50,14 +51,24 @@ def write_json(path: Path, data: object) -> None:
         raise
 
 
+def write_json(path: Path, data: object) -> None:
+    """Atomically replace `path` with `data` as JSON (see write_text)."""
+    write_text(path, json.dumps(data, indent=2) + "\n")
+
+
 def slug(text: str) -> str:
     """A valid agent name made from the first words of `text`."""
     words = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-").split("-")
     return "-".join(words[:5])[:_MAX_NAME].strip("-") or "agent"
 
 
+def is_name(value: object) -> bool:
+    """Whether `value` is a valid agent name."""
+    return isinstance(value, str) and len(value) <= _MAX_NAME and _NAME.fullmatch(value) is not None
+
+
 def _checked(name: str) -> str:
-    if len(name) > _MAX_NAME or not _NAME.fullmatch(name):
+    if not is_name(name):
         raise ValueError(f"invalid agent name {name!r}: use lowercase letters, digits and dashes")
     return name
 
@@ -69,6 +80,11 @@ def task_file(name: str) -> Path:
 def screenshots_dir(name: str) -> Path:
     """Where an agent saves screenshots of the views it changed; the Telegram bot sends the new ones."""
     return SCREENSHOTS / _checked(name)
+
+
+def ready_file(name: str) -> Path:
+    """The file a desk agent's gate writes when its session has started: the proof that the gate is loaded (confirm_gate.ts)."""
+    return CONFIRM / f"{_checked(name)}.ready"
 
 
 def unique_name(base: str) -> str:

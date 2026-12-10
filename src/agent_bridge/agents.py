@@ -109,6 +109,8 @@ def observe(t: dict, blocks: dict[int, dict]) -> Observation:
         "branch": t.get("branch"),
         "cwd": t["cwd"],
     }
+    if t.get("role") == "desk":
+        status["desk"] = True  # no repository: no branch, diff or ship
     if t.get("adopted"):
         status["adopted"] = True
     if t.get("shipped_at"):
@@ -202,6 +204,8 @@ def pr_status(t: dict) -> dict | None:
     The preview and the comments are read only while the pull request is open. Raises RuntimeError when gh fails.
     gh reads as the agent's GitHub account (`github_account`), which can see its repository.
     """
+    if not t.get("branch"):
+        return None  # no branch, no pull request: a desk agent, or a session outside git
     cwd, account = t["cwd"], t.get("github_account")
     fields = "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt"
     try:

@@ -32,6 +32,7 @@ flowchart LR
 - **Hands-off monitoring.** `wait_for_agents` returns when a turn ends. You get each agent's final report (a `## Report` section), its commits, and a full diff that includes uncommitted edits. The server warns you when an agent looks stuck on an approval or dialog.
 - **Live view.** Every agent is a normal Tern tab: watch it work, or type into it yourself.
 - **An Agents panel in Tern.** The optional [Tern plugin](tern-plugin/) lists your agents with their state, model and report, jumps to an agent's tab, shows its diff, and adds a widget counting them.
+- **Desk agents for Slack, Linear, HubSpot and the web.** From Telegram, an agent with no repository uses the MCP servers you configured in omp and web search: it reads freely, and anything that sends or changes something, or fetches a web address, waits for your **Envoyer** on the phone. See [Telegram](#telegram).
 
 ## Quick start
 
@@ -101,7 +102,7 @@ These are Claude's prompts. An agent's own approval prompts, inside its session,
 
 | Tool | What it does |
 |---|---|
-| `start_agent(repo, task, name?, base?, engine?, model?, thinking?, auto_approve?, isolate?)` | Creates the agent's copy of the repository and branch `agent/<name>`, then starts the agent in a Tern tab |
+| `start_agent(task, repo?, name?, base?, engine?, model?, thinking?, auto_approve?, isolate?)` | Creates the agent's copy of the repository and branch `agent/<name>`, then starts the agent in a Tern tab. Without `repo` (or with it null) it starts a [desk agent](#telegram) instead: no repository, omp only, the MCP servers you configured and web search |
 | `discover_sessions(include_saved?, limit?)` | Lists omp / Claude Code sessions running in Tern (any window) and recent saved sessions |
 | `adopt_session(block? \| session_file?, name?, base?)` | Takes over a live session in place, or reopens a saved one in a new tab |
 | `list_agents()` / `get_agent(name, history?)` | Shows state, model, thinking level, last message (the report), commits and uncommitted changes |
@@ -196,6 +197,16 @@ What you can do:
 
   **Fix** and **Fix CI** type the findings into the agent's session (file, line and comment; failed checks and their links), framed as review findings to weigh and not as orders, and ask it to fix what is real, push to the same branch and report. 👀 on the line means it was delivered. What was already announced is kept in `~/.agent-bridge/telegram.json`, so a restart does not repeat it.
 - **Review from the phone.** Agents save PNG screenshots of every view they change, at desktop and mobile width, in `~/.agent-bridge/screenshots/<agent>/`, outside their checkout so they are never committed, and name in their Report the views they could not reach (login, missing data). Right after the finished line the bot sends the ones saved since the last time into the agent's topic, as one album: up to 10, newest first, with the file names as captions. Each image is sent once. Telegram takes a photo only up to 10 MB, 10 000 px for its width plus its height, and 20 times as long as wide: an image beyond that is named in a `⚠` line instead of being sent, and if Telegram still refuses one photo of an album, the others come one by one.
+- **Desk agents: Slack, Linear, HubSpot, the web.** What is not about a repository goes to a **desk agent**: an agent with no repository that uses the MCP servers you configured in omp (Slack, Linear, HubSpot, …) and web search, to answer questions, summarize and do discovery. Ask the orchestrator ("what did support say today?", "summarize my open Linear issues", "tell Claire in Slack that we ship on Thursday"): it starts one named `desk` the first time, messages it afterwards, and the agent gets its own topic like the others. It runs omp in `~/.agent-bridge/desk` with four built-in tools only (`read`, `grep`, `glob`, `web_search`: no shell, no edits), and an omp extension, `confirm_gate.ts`, judges every tool call before it runs:
+  - **Reads run freely.** An MCP tool runs at once when its server does not say that it writes (omp's read-only hint is not `false`) and its own name starts with a read verb (`get`, `list`, `search`, `read`, `query`, `discover`, `extract`, `whoami`, `fetch`, `find`, `guidance`), or is HubSpot's `tool_guidance`. When the server gives no hint, the name must also have no write verb anywhere (`get_post` asks). Reading and searching local files runs at once, and so does web search (see the last point).
+  - **Anything that sends or changes something asks you first.** The agent calls the tool with the exact final content; the bot posts the whole call in the agent's topic (`✉️ slack · send_message`, then every argument, nested ones as compact JSON) with **Envoyer** and **Annuler**. Nothing is cut: a long call comes as several messages, with the buttons under the last. A call over 12 000 characters is too large to review on a phone: the bot shows its start and a note, and offers **Annuler** only. Characters that draw nothing (zero-width, bidirectional overrides, tag characters, variation selectors, other controls) appear as their code point, `⟨U+202E⟩`, instead of disappearing (an emoji's variation selector shows too), and links are not previewed. Nothing leaves until you tap Envoyer, and a call you cancel is not retried unless you ask.
+  - **The message tells how it ended.** At your tap it reads `✅ Approuvé` (the call has not run yet) or `🚫 Annulé`, without buttons. Once an approved call has ended its gate tells the bot, and `✅ Approuvé` becomes `✅ Envoyé`, or `⚠ Échec` when the tool returned an error. A bot restarted in between leaves the message at `✅ Approuvé`.
+  - **When in doubt, it asks.** A tool whose name starts with anything but a read verb (`write_query`, `execute_query`, `save_issue`), that goes on to write (`get_or_insert_row`, `find_and_replace`, `list_add_task`), or whose server says it is not read-only asks, even when its name sounds like a read: Linear's `whoami` and Slack's `get_file_upload_url` ask for that last reason. When omp gives no description of a tool, its registered name is read the same way, its first word taken for the server's, and any doubt asks.
+  - **A web address asks too.** omp's `read` fetches `http://`, `https://` and `www.` addresses, and other schemes (`ssh://`, …) reach beyond plain files; an address can carry data out. A `read`, `grep` or `glob` of anything that is not a local path waits for Envoyer like a send, with the address in the request.
+  - **Nothing else runs.** Any other tool is refused without a question. That includes omp's `report_issue`, the upload of its Auto-QA to a remote service, which is also switched off in the agent's omp settings.
+  - **No answer means no.** A request waits 30 minutes, then the call is refused and the agent says nothing was sent; tapping later marks the message `⌛ Expired`. The bot has to be running to ask: without it, or if anything goes wrong, nothing is sent.
+  - **No gate, no work.** omp starts even when an extension fails to load, with all your MCP tools open, so the task is not on its command line: it is typed into the tab once the gate has written its `<agent>.ready` file. If that has not happened after 30 seconds, `start_agent` closes the tab and fails. A later message is typed only when that file is there and belongs to the process running in the tab; otherwise the session is resumed in a new tab first.
+  - **A web search is not asked about.** Its query goes to a search provider. The agent is told to keep private details out of it, but a hostile page or message could still try to make it put what it read into one.
 - **Speak.** A voice note is transcribed on your Mac with [whisper.cpp](https://github.com/ggml-org/whisper.cpp): the recording never leaves the machine. The bot reacts 👀 and treats it as typed text. One-time setup:
   ```sh
   brew install whisper-cpp ffmpeg
@@ -211,6 +222,7 @@ Security:
   - no MCP server other than agent-bridge;
   - `press_keys` and `stop_agent` denied, so a phone message can't approve an agent's prompt or delete its work. Do those at the Mac.
 - **Pushing needs your say-so.** The orchestrator never asks an agent to push or open a pull request on its own initiative. A push follows only your tap on Ship, Fix or Fix CI, or your telling the orchestrator to ship; the pull request Ship opens is a draft.
+- **A desk agent sends or changes nothing without your tap.** Its built-in tools are `read`, `grep`, `glob` and `web_search`. Every MCP call that is not a read, and every `read`, `grep` or `glob` of something that is not a local path, waits for Envoyer; any other tool is refused. The gate blocks a call when you cancel, when 30 minutes pass, when its settings are missing, and on any error, and an agent whose gate did not load is never given work (its tab is closed). Only the paired account can answer. The bot shows the whole call as it will be sent, so that a long message cannot hide its recipient: nothing is cut, hidden characters appear as `⟨U+XXXX⟩`, and a call too large to read on a phone can only be cancelled.
 - **Nothing listens on the network.** The bot uses long polling.
 - **Only the paired account counts.** Messages from any other account and from group chats are ignored. Pairing closes after 5 wrong codes.
 - **One bot at a time.** `--unpair` refuses to run while the bot is running.
@@ -223,7 +235,7 @@ Security:
 
 | Environment variable | Default |
 |---|---|
-| `AGENT_BRIDGE_HOME` | `~/.agent-bridge` (tasks, worktrees, sessions, `config.json`) |
+| `AGENT_BRIDGE_HOME` | `~/.agent-bridge` (tasks, worktrees, sessions, the desk agents' directory and their confirmation requests, `config.json`) |
 | `AGENT_BRIDGE_ISOLATION` | ovnfs when installed, else git worktrees; `worktree` forces git worktrees |
 | `AGENT_BRIDGE_TERN_SESSION` | `agents` |
 | `AGENT_BRIDGE_TERN` / `AGENT_BRIDGE_OMP` / `AGENT_BRIDGE_CLAUDE` / `AGENT_BRIDGE_OVNFS` / `AGENT_BRIDGE_GH` | auto-detected |
@@ -272,6 +284,7 @@ What it does not protect against:
 - **Agents run as you.** An agent can do whatever its engine's approval settings allow, in the repository you point it at. Only start agents on repositories you trust.
 - **The model policy is a rule for the orchestrator, not a sandbox.** The orchestrator can change it with `set_model_policy`, and an adopted session keeps the model it already runs on.
 - **Approving a prompt with `press_keys` runs that command.** Read the screen first.
+- **A desk agent reads local files freely, and its web search is not confirmed.** It can read files on your Mac, and a web search sends its query to a search provider: a hostile page or message could try to make it put what it read (a file, a message) into a search. Confirmation covers MCP tools and what `read` can fetch, and goes by omp's description of each tool and by its name: a server that marks a write as read-only (`readOnlyHint: true`) under a read-looking name would not ask.
 
 Please report vulnerabilities privately through GitHub's "Report a vulnerability" button on the repository's Security tab.
 
@@ -296,12 +309,15 @@ Run `agent-bridge doctor` first.
 | `not allowed by the model policy` | `get_model_policy`, then pick an allowed model or change the policy |
 | `auto_approve is disabled` | Run `agent-bridge auto-approve on` in a terminal, if you want agents to run tools without asking |
 | `wait_for_agents` timed out | Expected: it returns within the MCP call limit; call it again |
+| A desk agent waits for you and nothing reaches the phone | The Telegram bot is not running: start `agent-bridge telegram`. After 30 minutes the call is refused and nothing is sent |
+| A desk agent fails to start with "confirmation gate did not load" | omp could not load `confirm_gate.ts`: run `omp -e <the path in the error>` in a terminal to see why. The tab was closed and nothing was typed into it |
 
 ## Development
 
 ```sh
 uv run --group dev pytest
 uv run --group dev ruff check src tests
+node --test tests/ts/*.test.ts   # the desk agents' confirmation gate (Node 22+)
 uv run agent-bridge serve      # stdio MCP server
 ```
 

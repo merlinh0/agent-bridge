@@ -75,17 +75,29 @@ def spawn_tab(session: str, cwd: Path | str, argv: list[str], title: str) -> int
     return block
 
 
+def _foreground(block: int, window: str | None) -> dict:
+    """What Tern knows of the program in the foreground of a block; empty if it cannot be read."""
+    try:
+        info = json.loads(tern("process", str(block), "--json", window=window))
+    except (RuntimeError, json.JSONDecodeError):
+        return {}
+    foreground = info.get("foreground") if isinstance(info, dict) else None
+    return foreground if isinstance(foreground, dict) else {}
+
+
 def foreground(block: int, window: str | None) -> list[str]:
     """Command line of the program in the foreground of a block, its name first (`omp`, `claude`, `zsh`…).
 
     Empty if it cannot be read.
     """
-    try:
-        info = json.loads(tern("process", str(block), "--json", window=window))
-    except (RuntimeError, json.JSONDecodeError):
-        return []
-    argv = [str(arg) for arg in (info.get("foreground") or {}).get("argv") or []]
+    argv = [str(arg) for arg in _foreground(block, window).get("argv") or []]
     return [Path(argv[0]).name, *argv[1:]] if argv else []
+
+
+def foreground_pid(block: int, window: str | None) -> int | None:
+    """Process id of the program in the foreground of a block; None if it cannot be read."""
+    pid = _foreground(block, window).get("pid")
+    return pid if type(pid) is int else None
 
 
 def submit(block: int, window: str | None, text: str) -> None:

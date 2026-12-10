@@ -14,6 +14,10 @@
   in the agent's topic, one line per change: opened (PR and Preview buttons), preview ready, CI green or red
   (Fix CI), new AI review comments (Fix), merged or closed. What it already said is kept in
   telegram.json, so a restart does not repeat it.
+- A desk agent (no repository: Slack, Linear, HubSpot, the web) asks before it sends or changes anything. Its gate
+  (confirm_gate.ts) leaves a request file; the bot posts the whole call in the agent's topic with Envoyer and Annuler
+  buttons (only Annuler when it is too large to review on a phone), a tap writes the answer file the gate waits for, and
+  the message is edited to say what was decided, then how the call ended.
 
 Only one Telegram account controls the bot: the one that sends the pairing code printed in the
 terminal. Messages from anyone else, and from group chats, are ignored.
@@ -21,12 +25,14 @@ terminal. Messages from anyone else, and from group chats, are ignored.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import secrets
 import stat
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -38,6 +44,7 @@ from .telegram import (
     MAX_ALBUM,
     MAX_FILE,
     MAX_PHOTO,
+    MAX_TEXT,
     PNG_SIGNATURE,
     TelegramError,
     Transport,
@@ -67,7 +74,19 @@ MAX_FAILED_CHECKS = 20  # failed checks Fix CI lists to the agent
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
 IMAGE_MAGIC = (PNG_SIGNATURE, JPEG_SIGNATURE)  # what a PNG and a JPEG start with
 REFUSAL_STATUSES = (400, 413)  # Telegram will not take what it was sent: a photo it dislikes (400), too much of it (413)
-BUTTON_LABELS = {"fixci": "Fix CI"}  # the others are the action's name, capitalized
+BUTTON_LABELS = {"fixci": "Fix CI", "ok": "Envoyer", "no": "Annuler"}  # the others are the action's name, capitalized
+CONFIRM_REQUEST = re.compile(r"([0-9a-f]{8})\.json")  # a desk agent's request file: its gate names it with 8 random hex digits
+CONFIRM_RESULT = re.compile(r"([0-9a-f]{8})\.result")  # what its gate leaves once an approved call has ended
+CONFIRM_ID = re.compile(r"[0-9a-f]{8}")
+CONFIRM_TEXT_MAX = 12000  # characters of a request that the phone shows whole; a call with more can only be cancelled
+CONFIRM_PREVIEW = 1500  # …of which the start is shown, to say what it was
+CONFIRM_PART_MAX = 3900  # one message of a request: room under Telegram's limit for the line that a tap adds
+CONFIRM_GRACE_SECONDS = 60  # a request is cleared away this long after its gate stopped waiting for it
+MAX_ANSWERED = 100  # taps remembered, so that a second one on the same request cannot undo the first
+NO_PREVIEW = {"is_disabled": True}  # Telegram's link_preview_options: a message with a link must not fetch it
+ANSWERS = {"send": "✅ Approuvé", "cancel": "🚫 Annulé"}  # said at the tap: an approved call has not run yet
+OUTCOMES = {"ok": "✅ Envoyé", "error": "⚠ Échec"}  # said once it has, as its gate records it
+EXPIRED = "⌛ Expired"
 
 COMMANDS = [
     ("status", "Every agent and its state"),
@@ -91,6 +110,7 @@ Each agent has its own topic: write there to talk to that agent.
 In an agent's topic, /report, /diff, /screen and /ship need no agent name.
 
 Messages are one line: when an agent finishes you get ✅ name: summary · files changed, with buttons for Report, Diff, Screen and Ship, then the screenshots it took. Once shipped, its topic follows the pull request: opened, preview ready, CI green or red, AI review comments (Fix has the agent address them), merged. Long orchestrator replies are cut: tap More for the rest.
+A desk agent (Slack, Linear, HubSpot, the web: ask the orchestrator) reads freely; before it sends or changes anything, or reads a web address, you get the whole call in its topic, with Envoyer and Annuler buttons. Nothing leaves until you tap Envoyer; a call too large to review on a phone can only be cancelled. The message then says ✅ Approuvé, and ✅ Envoyé or ⚠ Échec once the call has ended.
 Voice notes work too: they are transcribed on the Mac. 👀 on your message means it was delivered."""
 
 NOT_PAIRED = "This bot is not paired yet. Send the 6-digit code shown in the terminal where `agent-bridge telegram` runs."
@@ -109,6 +129,7 @@ class Backend:
     ship: Callable[[str], str]  # asks the agent to push and open a draft PR; raises ValueError / RuntimeError when it cannot
     pr_status: Callable[[str], dict | None]  # the agent's pull request (agents.pr_status); RuntimeError if gh fails
     screenshots_dir: Callable[[str], Path]  # where the agent saves its screenshots
+    confirm_dir: Callable[[], Path]  # where desk agents' gates leave their requests, and where the answers go
     download: Callable[[str], bytes]  # a Telegram file path → its bytes
     upload: Uploader  # sendPhoto / sendMediaGroup with their files, as multipart
     transcribe: Callable[[bytes], str]  # a voice note → text; raises RuntimeError naming what is missing
@@ -134,6 +155,7 @@ def live_backend(server_command: list[str], download: Callable[[str], bytes], up
         ship=lambda name: server.ship_agent(name)["delivered"],
         pr_status=lambda name: agents.pr_status(store.load(name)),
         screenshots_dir=store.screenshots_dir,
+        confirm_dir=lambda: store.CONFIRM,
         download=download,
         upload=upload,
         transcribe=transcribe,
@@ -178,6 +200,7 @@ class Settings:
     topics: dict[str, int] = field(default_factory=dict)  # agent name → message_thread_id of its topic
     prs: dict[str, Shipped] = field(default_factory=dict)  # agent name → what was said about its pull request
     shots: dict[str, int] = field(default_factory=dict)  # agent name → modification time (ns) of the newest screenshot sent
+    asked: list[str] = field(default_factory=list)  # ids of the confirmation requests already posted and not answered yet
 
     @classmethod
     def load(cls, path: Path) -> Settings:
@@ -187,6 +210,7 @@ class Settings:
             data = json.loads(path.read_text(encoding="utf-8"))
             settings = cls(data.get("user_id"), data.get("chat_id"), data.get("offset", 0), data.get("topics", {}))
             settings.shots = data.get("shots", {})
+            settings.asked = data.get("asked", [])
             settings.prs = {name: Shipped(**fields) for name, fields in data.get("prs", {}).items()}
         except (ValueError, AttributeError, TypeError) as e:
             raise RuntimeError(f"{path} is corrupt ({e}); delete it and pair again") from e
@@ -198,6 +222,8 @@ class Settings:
             or not isinstance(settings.shots, dict)
             or not all(isinstance(k, str) and _is_int(v) for k, v in settings.shots.items())
             or not all(shipped.valid() for shipped in settings.prs.values())
+            or not isinstance(settings.asked, list)
+            or not all(isinstance(i, str) for i in settings.asked)
         ):
             raise RuntimeError(f"{path} has unexpected values; delete it and pair again")
         return settings
@@ -206,6 +232,7 @@ class Settings:
         data = {"user_id": self.user_id, "chat_id": self.chat_id, "offset": self.offset, "topics": self.topics}
         data["prs"] = {name: asdict(shipped) for name, shipped in self.prs.items()}
         data["shots"] = self.shots
+        data["asked"] = self.asked
         store.write_json(path, data)
 
 
@@ -228,6 +255,9 @@ class Bridge:
         self.topics_enabled = True  # False once Telegram refuses topics: everything then goes to the main chat
         self.pr_due: dict[str, float] = {}  # agent name → when its pull request may be read again, by self.clock
         self.pr_failed: dict[str, str] = {}  # agent name → why the last read failed: each failure is logged once
+        self.answered: dict[str, str] = {}  # request id → what the user decided, send or cancel: the first tap stands
+        self.confirm_failed: str | None = None  # why the requests could not be read: logged once
+        self.approved: dict[str, tuple[int, str]] = {}  # request id → (message id, text) of an approved call that has not ended
 
     # ------------------------------------------------------------ lifecycle
 
@@ -313,7 +343,10 @@ class Bridge:
             except TelegramError as e:  # too old after a restart: the button press itself still counts
                 self.log(f"Could not acknowledge a button press ({e}); running it anyway.")
             action, _, name = str(callback.get("data", "")).partition(":")
-            self._run(action, name, origin.get("message_id"), here)
+            if action in ("ok", "no"):  # Envoyer or Annuler on a desk agent's request
+                self._answer_confirmation(action == "ok", name, origin, here)
+            else:
+                self._run(action, name, origin.get("message_id"), here)
         elif isinstance(text := message.get("text"), str):
             self._text(text, message.get("message_id"), here)
         elif isinstance(media := message.get("voice") or message.get("audio"), dict):
@@ -414,12 +447,14 @@ class Bridge:
             self.send(f"Unknown command /{action}. Send /help for the list.", agent=here)
 
     def tick(self) -> None:
-        """Post what changed since the last check: finished turns, new warnings and news of shipped pull requests.
+        """Post what changed since the last check: desk agents' requests, finished turns, warnings, shipped pull requests.
 
         A change is recorded only once its message is sent, so a failed send is retried on the next check.
         """
         statuses = self.backend.statuses()
         self._sync_topics(statuses)
+        asking = self._ask_confirmations()  # an agent that waits for the user's answer is not stuck
+        self._report_outcomes()
         shipped: dict[str, float] = {}  # the agents that were asked to ship
         for status in statuses:
             name, state = status["name"], status["state"]
@@ -430,7 +465,7 @@ class Bridge:
             self.seen[name] = state
             if finished and name != ORCHESTRATOR:
                 self._send_screenshots(name)  # after the state is recorded: a failure here must not repeat the line above
-            if warning := status.get("warning"):
+            if (warning := status.get("warning")) and name not in asking:
                 if name not in self.warned:
                     self.send(f"⚠ {name}: {_clip(' '.join(warning.split()), SUMMARY_MAX)}", _buttons(name, ("screen",)), name)
                     self.warned.add(name)
@@ -463,8 +498,13 @@ class Bridge:
             line = f"{name} is {report['state']}" + (f": {what}" if what else "")
         if changes := _changes(report.get("diffstat_vs_base")):
             line += f" · {changes}"
-        shippable = report["state"] == "idle" and report.get("branch")
-        self.send(line, _buttons(name, ("report", "diff", "screen", "ship") if shippable else ("report", "diff", "screen")), name)
+        if report.get("desk"):
+            actions = ("report", "screen")  # no repository: no diff, nothing to ship
+        elif report["state"] == "idle" and report.get("branch"):
+            actions = ("report", "diff", "screen", "ship")
+        else:
+            actions = ("report", "diff", "screen")
+        self.send(line, _buttons(name, actions), name)
 
     def _send_report(self, name: str, report: dict, here: str | None) -> None:
         """The full report, asked for."""
@@ -475,7 +515,9 @@ class Bridge:
         if report.get("warning"):
             lines.append(f"⚠ {report['warning']}")
         body = report.get("last_message") or "(no message)"
-        self.send("\n".join(lines) + "\n\n" + body, _buttons(name, ("diff", "screen")), here)
+        self.send(
+            "\n".join(lines) + "\n\n" + body, _buttons(name, ("screen",) if report.get("desk") else ("diff", "screen")), here
+        )
 
     def _status_text(self) -> str:
         statuses = self.backend.statuses()
@@ -499,14 +541,25 @@ class Bridge:
                 self.log(f"Could not react to a message ({e}); confirming in text.")
         self.send(text, agent=here)
 
-    def send(self, text: str, buttons: list[list[dict]] | None = None, agent: str | None = None) -> None:
-        """Post to the main chat, or to `agent`'s topic when it has one."""
+    def send(
+        self,
+        text: str,
+        buttons: list[list[dict]] | None = None,
+        agent: str | None = None,
+        *,
+        limit: int = MAX_TEXT,
+        previews: bool = True,
+    ) -> None:
+        """Post to the main chat, or to `agent`'s topic when it has one, in messages of at most `limit` characters with the
+        buttons on the last one. `previews=False` keeps Telegram from fetching the links the text contains."""
         if self.settings.chat_id is None:
             return
         thread = self._topic(agent) if agent else None
-        parts = chunks(text)
+        parts = chunks(text, limit)
         for i, part in enumerate(parts):
             params: dict = {"chat_id": self.settings.chat_id, "text": part}
+            if not previews:
+                params["link_preview_options"] = NO_PREVIEW
             if buttons and i == len(parts) - 1:
                 params["reply_markup"] = {"inline_keyboard": buttons}
             thread = self._post(params, agent, thread)
@@ -706,6 +759,129 @@ class Bridge:
         if mtime > self.settings.shots.get(name, 0):
             self.settings.shots[name] = mtime
             self._save()
+
+    # ------------------------------------------------------------ confirmations
+
+    def _ask_confirmations(self) -> set[str]:
+        """Post each request a desk agent's gate left for the user, once, in the agent's topic with Envoyer and Annuler buttons.
+
+        A request counts as posted once its message is sent, so a failed send is retried on the next check and a restart
+        does not post it again; those no longer on disk (answered, timed out) are forgotten.
+        Returns the agents that have a request waiting: they are not stuck, they wait for the user.
+        """
+        if self.settings.chat_id is None:
+            return set()
+        directory = self.backend.confirm_dir()
+        try:
+            waiting = _confirm_requests(directory, time.time())
+        except OSError as e:
+            if self.confirm_failed != str(e):  # once per distinct failure, not on every check
+                self.log(f"Could not read the confirmation requests in {directory}: {e}")
+            self.confirm_failed = str(e)
+            return set()
+        self.confirm_failed = None
+        asked = [rid for rid in self.settings.asked if rid in waiting]
+        if asked != self.settings.asked:
+            self.settings.asked = asked
+            self._save()
+        for rid, request in waiting.items():
+            if rid in self.settings.asked or (directory / f"{rid}.answer").exists():
+                continue
+            if request is None:
+                self.log(f"Ignored confirmation request {rid}: it is not one the gate writes.")
+            else:
+                self._ask(rid, request)
+            self.settings.asked.append(rid)
+            self._save()
+        return {request["agent"] for request in waiting.values() if request}
+
+    def _ask(self, rid: str, request: dict) -> None:
+        agent = request["agent"]
+        title = self._line(agent, "✉️", _confirm_title(request["tool"]))
+        text, whole = _confirm_text(title, request.get("input"))
+        buttons = _buttons(rid, ("ok", "no") if whole else ("no",))  # Envoyer is offered under the whole call only
+        self.send(text, buttons, agent, limit=CONFIRM_PART_MAX, previews=False)
+
+    def _answer_confirmation(self, send: bool, rid: str, origin: dict, here: str | None) -> None:
+        """Record the user's tap on Envoyer or Annuler for request `rid`, then say on its message what became of it.
+
+        An approved call has not run yet: its message says Approuvé, and _report_outcomes says how the call ended.
+        """
+        if not CONFIRM_ID.fullmatch(rid):
+            self.log(f"Ignored a confirmation button with an invalid id ({_clip(_inline(rid), 40)!r}).")
+            return
+        decided = self.answered.get(rid)  # a second tap, from a keyboard that was not updated yet: the first answer stands
+        if decided is None:
+            directory = self.backend.confirm_dir()
+            if self._waiting(directory, rid):
+                decided = "send" if send else "cancel"
+                try:
+                    store.write_text(directory / f"{rid}.answer", decided)
+                except OSError as e:
+                    self.send(f"⚠ Your answer could not be recorded ({e.strerror or e}): the request will time out.", agent=here)
+                    return
+                _remember(self.answered, rid, decided)
+                if decided == "send" and origin.get("message_id") is not None and isinstance(origin.get("text"), str):
+                    _remember(self.approved, rid, (origin["message_id"], origin["text"]))
+        self._mark_confirmation(origin, ANSWERS[decided] if decided else EXPIRED)
+
+    def _waiting(self, directory: Path, rid: str) -> bool:
+        """Whether the gate of request `rid` can still take an answer: its request is there, and its agent is running."""
+        request = directory / f"{rid}.json"
+        if not request.is_file():
+            return False
+        agent = (_read_request(request) or {}).get("agent")
+        if self.seen.get(agent) not in ("exited", "closed"):
+            return True
+        for path in (request, directory / f"{rid}.answer"):  # its session ended with the call pending: nobody reads an answer
+            with contextlib.suppress(OSError):
+                path.unlink()
+        return False
+
+    def _mark_confirmation(self, origin: dict, status: str) -> None:
+        """Replace a confirmation message's buttons with what became of its request."""
+        message_id, text = origin.get("message_id"), origin.get("text")
+        if message_id is None or self.settings.chat_id is None:
+            return
+        shown = f"{text}\n\n{status}" if isinstance(text, str) and text else status
+        try:  # no reply_markup: the buttons go
+            params = {
+                "chat_id": self.settings.chat_id,
+                "message_id": message_id,
+                "text": shown,
+                "link_preview_options": NO_PREVIEW,
+            }
+            self.api("editMessageText", params)
+        except TelegramError as e:  # a second tap finds the message already edited
+            if e.status in FATAL_STATUSES:
+                raise
+            self.log(f"Could not update a confirmation message ({e}).")
+
+    def _report_outcomes(self) -> None:
+        """Say on the message of each approved call how it ended, once its gate has recorded that (`<id>.result`).
+
+        A result nobody here approved (the bot was restarted since) is cleared away unread: its message stays Approuvé.
+        """
+        if self.settings.chat_id is None:
+            return
+        directory = self.backend.confirm_dir()
+        try:
+            with os.scandir(directory) as entries:
+                results = [
+                    (match[1], directory / entry.name)
+                    for entry in entries
+                    if (match := CONFIRM_RESULT.fullmatch(entry.name)) and entry.is_file(follow_symlinks=False)
+                ]
+        except OSError:  # nothing has been asked yet, or the directory cannot be read: _ask_confirmations says so
+            return
+        for rid, path in results:
+            try:
+                outcome = path.read_text(encoding="utf-8").strip()
+                path.unlink()
+            except OSError:
+                continue
+            if (approved := self.approved.pop(rid, None)) and outcome in OUTCOMES:
+                self._mark_confirmation({"message_id": approved[0], "text": approved[1]}, OUTCOMES[outcome])
 
     # ------------------------------------------------------------ topics
 
@@ -920,3 +1096,107 @@ def _read_image(dfd: int, name: str) -> bytes | None:
             os.close(fd)
     except OSError:
         return None
+
+
+def _read_request(path: Path) -> dict | None:
+    """The request in `path`, or None when it is not one the gate writes: {id, agent, tool, input, at}."""
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(request, dict) or not store.is_name(request.get("agent")) or not isinstance(request.get("tool"), str):
+        return None
+    return request
+
+
+def _confirm_requests(directory: Path, now: float) -> dict[str, dict | None]:
+    """The requests waiting in `directory` by id, the oldest first, each read (None when it is not what the gate writes).
+
+    One that outlived what its gate waits for was left by a gate that died with its session: it is removed, with its
+    answer, and not listed. A directory that does not exist yet holds no request.
+    """
+    found: list[tuple[float, str]] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                match = CONFIRM_REQUEST.fullmatch(entry.name)
+                if match is None:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    modified = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:  # its gate took it back in the meantime
+                    continue
+                if now - modified > store.CONFIRM_SECONDS + CONFIRM_GRACE_SECONDS:
+                    for leftover in (directory / entry.name, directory / f"{match[1]}.answer"):
+                        with contextlib.suppress(OSError):
+                            leftover.unlink()
+                    continue
+                found.append((modified, match[1]))
+    except FileNotFoundError:
+        return {}
+    return {rid: _read_request(directory / f"{rid}.json") for _, rid in sorted(found)}
+
+
+# Characters that draw nothing, or change how the text around them reads, besides those Unicode files under Cc, Cf, Cs
+# and Co: the fillers that render blank, the variation selectors, and the tag characters.
+_BLANKS = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0")
+_INVISIBLE_RANGES = ((0x180B, 0x180F), (0xFE00, 0xFE0F), (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
+
+
+def _hidden(ch: str) -> bool:
+    """Whether `ch` draws nothing, or changes how the text around it reads: a control, format (zero-width, bidirectional,
+    tag…), surrogate or private-use character, a variation selector, or a filler that renders blank."""
+    code = ord(ch)
+    return (
+        unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co")
+        or ch in _BLANKS
+        or any(low <= code <= high for low, high in _INVISIBLE_RANGES)
+    )
+
+
+def _visible(text: str) -> str:
+    """`text` as the phone shows a request: line breaks kept, tabs as spaces, and every hidden character shown as its code
+    point (⟨U+202E⟩) rather than dropped, so that nothing a value contains goes unseen."""
+    text = re.sub(r"\r\n|[\r\x85\u2028\u2029]", "\n", text).replace("\t", " ")
+    return "".join(f"⟨U+{ord(ch):04X}⟩" if ch != "\n" and _hidden(ch) else ch for ch in text)
+
+
+def _remember(table: dict, key: str, value: object) -> None:
+    """`table[key] = value`, keeping the MAX_ANSWERED newest entries."""
+    table[key] = value
+    while len(table) > MAX_ANSWERED:
+        del table[next(iter(table))]
+
+
+def _confirm_title(tool: str) -> str:
+    """`slack · send_message` from `mcp__slack_send_message`: the server and the tool, as the phone names them."""
+    server, _, name = tool.removeprefix("mcp__").partition("_")
+    return _inline(_visible(f"{server} · {name}" if name else server))
+
+
+def _confirm_text(title: str, arguments: object) -> tuple[str, bool]:
+    """A request as the phone shows it, and whether that is the whole call.
+
+    Every argument is listed, whole: a string as it is, anything else as compact JSON. Further lines of a value are
+    indented, so that nothing a value says can pass for another argument. A call that takes more than CONFIRM_TEXT_MAX
+    characters is not shown whole: only its start and a note are, and it cannot be approved, only cancelled.
+    """
+    if arguments is None:
+        items = []
+    elif isinstance(arguments, dict):
+        items = list(arguments.items())
+    else:
+        items = [("input", arguments)]
+    lines, size = [title], len(title)
+    for key, value in items:
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        line = f"{_inline(_visible(str(key)))}: " + _visible(value[: CONFIRM_TEXT_MAX + 1]).replace("\n", "\n  ")
+        lines.append(line)
+        size += 1 + len(line)
+        if size > CONFIRM_TEXT_MAX:
+            note = f"⚠ Too large to review on a phone (more than {CONFIRM_TEXT_MAX} characters): only Annuler is offered."
+            return f"{_clip(chr(10).join(lines), CONFIRM_PREVIEW)}\n\n{note}", False
+    return "\n".join(lines), True

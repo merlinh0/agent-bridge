@@ -56,3 +56,15 @@ jobs:
           curl -fsSL -o luau-lsp.zip "https://github.com/JohnnyMorganz/luau-lsp/releases/download/$LUAU_LSP/luau-lsp-linux-x86_64.zip"
           unzip -q luau-lsp.zip
           ./luau-lsp analyze --definitions=tern-plugin/tern.d.luau --platform=standard tern-plugin/host.luau tern-plugin/window.luau tern-plugin/common.luau
+
+  omp-extension:
+    # The confirmation gate that desk agents run with uses only Node built-ins; Node strips its types natively.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: node --test tests/ts/*.test.ts
