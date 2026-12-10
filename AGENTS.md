@@ -11,6 +11,7 @@ What agent-bridge does and how it is used: [README.md](README.md) (French: READM
 | `catalog.py`, `models.py` | The live model catalog, the fast / balanced / frontier tiers (following omp's model roles of the same name), the allowlist. |
 | `orchestrator.py` | The locked-down omp session the Telegram bot talks to. |
 | `remote.py`, `telegram.py`, `voice.py` | The Telegram bot: one topic per agent, one-line notifications, Ship and PR follow-up, screenshots, voice notes (whisper.cpp). |
+| `accounts.py` | The GitHub account an agent pushes as (config, else its repository's noreply commit email), and the wrapper that runs it with that account's token. |
 | `tern.py`, `checkouts.py`, `store.py`, `proc.py` | Tern tabs, isolated checkouts (ovnfs or git worktree), agent records under `~/.agent-bridge`, subprocess helpers. |
 | `cli.py` | `agent-bridge install / doctor / telegram / voice / …`. |
 | `tern-plugin/` | The Agents panel for Tern (Luau). |

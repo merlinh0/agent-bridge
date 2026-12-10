@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bridge import checkouts, server, store, tern
+from agent_bridge import accounts, checkouts, server, store, tern
 from agent_bridge.models import Models
 
 CATALOG = [
@@ -75,6 +75,7 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "models", Models())
     monkeypatch.setattr(Models, "catalog", lambda self, refresh=False: CATALOG)
     monkeypatch.setattr(Models, "omp_roles", lambda self: {})  # never the developer's own omp config
+    monkeypatch.setattr(accounts, "account_for", lambda repo: None)  # nor their git identity or gh logins
     monkeypatch.setattr(server, "RESTART_GRACE_SECONDS", 0)
     monkeypatch.setattr(checkouts, "BACKEND", "worktree")  # CI has no ovnfs; its own calls are checked live
     store.ensure_dirs()

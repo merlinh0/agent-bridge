@@ -230,6 +230,13 @@ Security:
 | `AGENT_BRIDGE_OMP_SESSIONS` | `~/.omp/agent/sessions` |
 | `AGENT_BRIDGE_TELEGRAM_TOKEN` | read from the macOS Keychain (`agent-bridge-telegram`) |
 
+**GitHub account per repository.** gh uses one active account for every repository. An agent instead pushes and opens pull requests as its repository's account, and the bot reads its pull request as that account too. The account is taken from:
+
+1. `github_accounts` in `config.json`: `"owner/repo"` or `"owner"` → login, with `""` keeping gh's active account;
+2. otherwise, the repository's commit email, when it is a GitHub noreply address (`<id>+<login>@users.noreply.github.com`).
+
+The agent's tab gets that account's token in `GH_TOKEN`, fetched inside the tab so it never shows in a command line, and git is made to ask gh for credentials. If gh has no login for the account, the agent does not start: run `gh auth login`.
+
 ## FAQ
 
 **How do I run several Claude Code or AI coding agents in parallel without conflicts?**

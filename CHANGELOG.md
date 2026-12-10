@@ -42,6 +42,10 @@
   its branch and opens a draft pull request (`gh pr create --draft`, in the repository's PR conventions), then ends its
   turn with the PR's URL. Refused while the agent works, without a git branch of its own, and on the repository's main
   branch; the orchestrator ships only when the user asks.
+- Each agent pushes and opens pull requests as its repository's GitHub account, not gh's active one: `github_accounts`
+  in `config.json` ("owner/repo" or "owner" → login), else the login in the repository's noreply commit email. The
+  token is fetched inside the agent's tab (never on a command line) and git is made to use it; the bot reads the
+  pull request as the same account. Without a gh login for the account, the agent does not start.
 - Telegram follows a shipped agent's pull request, reading the newest one of its branch in the repository (not a
   fork's, not one closed before the last shipping) with `gh`: one agent per check, once a minute each, every five
   minutes while `gh` keeps failing. It posts one line in the agent's topic per change: opened (PR and Preview

@@ -21,9 +21,11 @@ class FakeGh:
     def __init__(self, answers: dict[str, object]) -> None:
         self.answers = answers
         self.calls: list[tuple[str, tuple[str, ...]]] = []
+        self.accounts: list[str | None] = []
 
-    def __call__(self, cwd: str, *args: str) -> str:
+    def __call__(self, cwd: str, *args: str, account: str | None = None) -> str:
         self.calls.append((cwd, args))
+        self.accounts.append(account)
         line = " ".join(args)
         for key, answer in self.answers.items():
             if key in line:

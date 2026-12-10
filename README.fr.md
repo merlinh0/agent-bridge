@@ -199,6 +199,7 @@ Sécurité :
   - aucun serveur MCP à part agent-bridge ;
   - `press_keys` et `stop_agent` interdits : un message du téléphone ne peut ni valider une demande d'un agent ni supprimer son travail. Ça se fait devant le Mac.
 - **Pousser demande ton accord.** L'orchestrateur ne demande jamais de lui-même à un agent de pousser ni d'ouvrir une pull request. Un push ne suit que ton appui sur Ship, Fix ou Fix CI, ou ta demande de livrer faite à l'orchestrateur ; la pull request ouverte par Ship est un brouillon.
+- **Chaque dépôt pousse avec son compte GitHub.** gh n'utilise qu'un compte actif pour tous les dépôts ; un agent, lui, pousse et ouvre ses pull requests avec le compte de son dépôt. Ce compte vient de `github_accounts` dans `config.json` (`"owner/repo"` ou `"owner"` → login), sinon de l'adresse noreply GitHub de l'e-mail de commit du dépôt. Sans connexion gh pour ce compte, l'agent ne démarre pas : `gh auth login`.
 - **Rien n'écoute sur le réseau.** Le bot fonctionne en long polling.
 - **Seul le compte appairé compte.** Les messages des autres comptes et des groupes sont ignorés. L'appairage se ferme après 5 codes faux.
 - **Un seul bot à la fois.** `--unpair` refuse de s'exécuter pendant qu'il tourne.

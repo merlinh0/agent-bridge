@@ -23,7 +23,7 @@ from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import agents, checkouts, proc, store, tern, transcripts
+from . import accounts, agents, checkouts, proc, store, tern, transcripts
 from . import catalog as cat
 from .models import OMP, Models
 
@@ -209,10 +209,25 @@ def launch(t: dict, message: str | None, resume: bool) -> None:
         _require_auto_approve_allowed()
     if t.get("role") != "orchestrator" and not t.get("adopted"):
         store.screenshots_dir(t["name"]).mkdir(parents=True, exist_ok=True)  # the agent's rules name it
-    t["block"] = tern.spawn_tab(TERN_SESSION, t["cwd"], _agent_argv(t, message, resume), f"{t['engine']}:{t['name']}")
+    argv = _agent_argv(t, message, resume)
+    if account := github_account(t):
+        if not agents.GH:
+            raise RuntimeError(f"{t['name']} pushes as {account}, which needs gh: install the GitHub CLI")
+        accounts.token(agents.GH, account)  # fails here, with the fix, rather than in the agent's tab
+        argv = accounts.run_as(agents.GH, account, argv)
+    t["block"] = tern.spawn_tab(TERN_SESSION, t["cwd"], argv, f"{t['engine']}:{t['name']}")
     if message:
         t["sent_at"] = time.time()
     store.save(t)
+
+
+def github_account(t: dict) -> str | None:
+    """The GitHub login the agent pushes as, resolved once and kept in its record (see accounts.py)."""
+    if t.get("role") == "orchestrator" or not t.get("repo"):
+        return None
+    if "github_account" not in t:  # a record from before accounts were tracked
+        t["github_account"] = accounts.account_for(t["repo"])
+    return t["github_account"]
 
 
 def _require_auto_approve_allowed() -> None:

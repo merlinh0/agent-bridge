@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import checkouts, proc, store, tern, transcripts
+from . import accounts, checkouts, proc, store, tern, transcripts
 
 STALL_SECONDS = 90  # a turn with no transcript activity for this long may be waiting on a dialog
 STARTUP_SECONDS = 20  # no transcript this long after launch: probably a startup dialog
@@ -176,15 +176,17 @@ def diff(t: dict, path: str | None = None, stat_only: bool = False, max_chars: i
     return out
 
 
-def _gh(cwd: str, *args: str) -> str:
+def _gh(cwd: str, *args: str, account: str | None = None) -> str:
+    """gh in `cwd`, as `account` when given (its token in GH_TOKEN), else as gh's active account."""
     if not GH:
         raise RuntimeError("gh not found; install the GitHub CLI (https://cli.github.com) and run `gh auth login`")
-    return proc.run([GH, *args], cwd=cwd, timeout=GH_TIMEOUT)
+    env = accounts.env(GH, account) if account else None
+    return proc.run([GH, *args], cwd=cwd, timeout=GH_TIMEOUT, env=env)
 
 
-def _gh_list(cwd: str, endpoint: str) -> list[dict]:
+def _gh_list(cwd: str, endpoint: str, account: str | None) -> list[dict]:
     """Every item of a paginated REST list. gh fills {owner} and {repo} from the checkout's remote."""
-    return [item for page in json.loads(_gh(cwd, "api", "--paginate", "--slurp", endpoint)) for item in page]
+    return [item for page in json.loads(_gh(cwd, "api", "--paginate", "--slurp", endpoint, account=account)) for item in page]
 
 
 def pr_status(t: dict) -> dict | None:
@@ -198,11 +200,15 @@ def pr_status(t: dict) -> dict | None:
     is not the agent's, and one that closed before the agent was last asked to ship belongs to an earlier life of the
     branch name (None: the agent has not opened its pull request yet).
     The preview and the comments are read only while the pull request is open. Raises RuntimeError when gh fails.
+    gh reads as the agent's GitHub account (`github_account`), which can see its repository.
     """
-    cwd = t["cwd"]
+    cwd, account = t["cwd"], t.get("github_account")
     fields = "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt"
     try:
-        found = json.loads(_gh(cwd, "pr", "list", "--head", t["branch"], "--state", "all", "--limit", "10", "--json", fields))
+        listed = _gh(
+            cwd, "pr", "list", "--head", t["branch"], "--state", "all", "--limit", "10", "--json", fields, account=account
+        )
+        found = json.loads(listed)
         own = [row for row in found if not row.get("isCrossRepository")]
         if not own:
             return None
@@ -220,8 +226,9 @@ def pr_status(t: dict) -> dict | None:
             "comments": [],
         }
         if pr["state"] == "open":
-            pr["comments"] = _reviews(_gh_list(cwd, f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/comments?per_page=100"))
-            pr["preview"] = _preview(_gh_list(cwd, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/comments?per_page=100"))
+            pulls, issues = f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}", f"repos/{{owner}}/{{repo}}/issues/{pr['number']}"
+            pr["comments"] = _reviews(_gh_list(cwd, f"{pulls}/comments?per_page=100", account))
+            pr["preview"] = _preview(_gh_list(cwd, f"{issues}/comments?per_page=100", account))
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise RuntimeError(f"unexpected answer from gh ({type(e).__name__}: {e})") from e
     return pr
