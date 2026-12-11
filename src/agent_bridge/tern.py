@@ -30,6 +30,19 @@ def _inspect(window: str | None) -> dict:
     return json.loads(tern("inspect", "--json", window=window))
 
 
+def in_pane() -> bool:
+    """Whether this process runs in a Tern pane. The CLI takes its window from the pane (`$TERN_PANE`, `$TERN_WINDOW_KEY`); outside
+    one (launchd, Claude Desktop, another terminal app) it takes the first window, the one with the empty key, and that window is
+    not always open: when the user closed it, Tern's daemon keeps its sessions, a tab made there succeeds and no window shows it."""
+    return bool(os.environ.get("TERN_PANE")) or "TERN_WINDOW_KEY" in os.environ
+
+
+def _open_windows(view: dict) -> list[str]:
+    """The keys of the windows on screen, oldest first (the first window's key is empty)."""
+    keys = {c.get("window", "") for c in view.get("clients", []) if c.get("kind") == "window"}
+    return sorted(keys, key=lambda key: (len(key), key))
+
+
 def scan() -> dict[int, dict]:
     """Every block of every Tern window, by id.
 
@@ -39,12 +52,15 @@ def scan() -> dict[int, dict]:
     Raises if a window cannot be read: a partial view would make a running agent look closed.
     """
     first = _inspect(None)
-    windows = sorted({c.get("window", "") for c in first.get("clients", []) if c.get("kind") == "window"})
-    if len(windows) > 1:
-        # Block ids are only valid in their own window, so each window is inspected by key.
+    windows = _open_windows(first)
+    # What `first` shows is the window of the pane this runs in, or else the first window: it stands for the only open window
+    # only when it is that one. Otherwise each window is read by its key (block ids are only valid in their own window).
+    if len(windows) == 1 and (in_pane() or windows == [""]):
+        views = {windows[0]: first}
+    elif windows:
         views = {window: _inspect(window) for window in windows}
     else:
-        views = {windows[0] if windows else None: first}
+        views = {None: first}
     blocks: dict[int, dict] = {}
     for window, view in views.items():
         panes = {p["pane"]: p for p in view.get("panes", [])}
@@ -62,16 +78,34 @@ def scan() -> dict[int, dict]:
     return blocks
 
 
+def _sessions(window: str | None) -> list[str]:
+    return [s["name"] for s in json.loads(tern("ls", "--json", window=window)).get("sessions", [])]
+
+
+def _where(session: str) -> tuple[str | None, bool]:
+    """The window a tab of `session` is made in, and whether the session already exists there.
+
+    In a pane the CLI picks the pane's window by itself (None). Outside one the bridge names the window: the open one that holds
+    the session, else the first open one. With none open there is nowhere to show the tab, and none is made.
+    """
+    if in_pane():
+        return None, session in _sessions(None)
+    windows = _open_windows(_inspect(None))
+    if not windows:
+        raise RuntimeError("Tern has no window open, so a new tab would be shown nowhere: open a Tern window and try again")
+    for window in windows:
+        if session in _sessions(window):
+            return window, True
+    return windows[0], False
+
+
 def spawn_tab(session: str, cwd: Path | str, argv: list[str], title: str) -> int:
     """Run `argv` in a new tab of `session` (created if needed) and return the block id."""
-    existing = json.loads(tern("ls", "--json")).get("sessions", [])
+    window, exists = _where(session)
     launch = ["--json", "--keep-open", "--cwd", str(cwd), "--", *argv]
-    if any(s["name"] == session for s in existing):
-        out = tern("new", "tab", session, *launch)
-    else:
-        out = tern("new", "session", session, *launch)
+    out = tern("new", "tab" if exists else "session", session, *launch, window=window)
     block = int(json.loads(out)["block"])
-    tern("rename", str(block), title, check=False)
+    tern("rename", str(block), title, check=False, window=window)  # a block id is only valid in its own window
     return block
 
 

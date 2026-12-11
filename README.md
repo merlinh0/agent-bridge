@@ -393,6 +393,7 @@ Run `agent-bridge doctor` first.
 |---|---|
 | Tools missing in Claude Desktop | Quit (⌘Q) and reopen Claude Desktop; check `agent-bridge doctor` |
 | `tern CLI not found` / Tern errors | Open Tern |
+| `Tern has no window open, so a new tab would be shown nowhere` | Open a Tern window. From a Tern pane, tabs open in that pane's window. From outside one (Claude Desktop, a launchd job) the bridge names the window itself: the open one that holds the `agents` session, else the first open one. Tern's own default is the first window, and once you have closed it Tern keeps its sessions and shows them nowhere: an agent started there runs, and nothing could list it |
 | Agent stuck in `starting` | `capture_screen`: a login, trust or startup dialog |
 | Agent `working` with a warning | `capture_screen`: probably an approval, which `press_keys` answers |
 | `not allowed by the model policy` | `get_model_policy`, then pick an allowed model or change the policy |

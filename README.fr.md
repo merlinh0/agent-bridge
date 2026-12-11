@@ -351,6 +351,7 @@ Commence par `agent-bridge doctor`.
 |---|---|
 | Les outils n'apparaissent pas dans Claude Desktop | ⌘Q puis relancer ; `agent-bridge doctor` |
 | `tern CLI not found` | Ouvrir Tern |
+| `Tern has no window open, so a new tab would be shown nowhere` | Ouvrir une fenêtre Tern. Depuis un volet Tern, les onglets s'ouvrent dans la fenêtre de ce volet. Depuis l'extérieur (Claude Desktop, une tâche launchd), le bridge choisit lui-même la fenêtre : celle, ouverte, qui contient la session `agents`, sinon la première ouverte. Par défaut Tern prend la première fenêtre ; une fois fermée, il garde ses sessions sans les afficher nulle part : un agent lancé là tourne, et rien ne pourrait le lister |
 | L'agent reste en `starting` | `capture_screen` : connexion, confiance du dossier ou dialogue de démarrage |
 | L'agent est en `working` avec un avertissement | `capture_screen` : sans doute une approbation, à régler avec `press_keys` |
 | `not allowed by the model policy` | `get_model_policy`, puis choisir un modèle autorisé ou modifier les règles |

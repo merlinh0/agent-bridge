@@ -134,3 +134,8 @@
   writes nothing. `install` refuses when the Mac is not set to the zone of `brief.json`.
 - `confirm_gate.ts` has a read-only mode (`AGENT_BRIDGE_GATE_MODE=read-only`) for runs nobody can answer: an MCP tool that reads
   runs, every other call is refused at once, and no request file is ever written.
+- Tern from outside a pane (Claude Desktop, a launchd job): the `tern` CLI then takes the first window, which is not open once
+  the user has closed it: Tern keeps its sessions and no window shows them, so a tab made there ran and `scan` never listed it
+  (and with one open window other than the first, `scan` read the closed one and saw no agent). `spawn_tab` now names the open
+  window (the one that holds the session, else the first open one; none open is an error) and `scan` reads each window by its
+  key. Inside a pane nothing changes.
