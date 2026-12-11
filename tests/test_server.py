@@ -654,3 +654,42 @@ def test_ship_agent_is_an_acting_tool_that_the_orchestrator_may_call():
     assert tools["ship_agent"].annotations == tools["send_message"].annotations
     assert "ship_agent" in server.ORCHESTRATOR_RULES
     assert "mcp__agent_bridge_ship_agent" not in orchestrator.DENIED_TOOLS
+
+
+def test_a_start_that_fails_once_its_tab_exists_closes_it_in_the_window_it_is_in(state, repo, fake_tern, monkeypatch):
+    fake_tern.window = "3"
+    real_save = store.save
+
+    def save(t):
+        if t.get("block") is not None:
+            raise RuntimeError("disk full")
+        real_save(t)
+
+    monkeypatch.setattr(store, "save", save)
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        start(repo, name="fix")
+
+    assert fake_tern.closed_in == [(fake_tern.closed[0], "3")]
+
+
+def test_a_tern_that_cannot_be_read_while_a_failed_start_is_cleaned_up_does_not_hide_why_it_failed(
+    state, repo, fake_tern, monkeypatch
+):
+    real_save = store.save
+
+    def save(t):
+        if t.get("block") is not None:
+            raise RuntimeError("disk full")
+        real_save(t)
+
+    def closed():
+        raise tern.TernClosed()
+
+    monkeypatch.setattr(store, "save", save)
+    monkeypatch.setattr(tern, "scan", closed)
+
+    with pytest.raises(RuntimeError, match="disk full"):  # not "Tern is not open"
+        start(repo, name="fix")
+
+    assert store.all_tasks() == [] and not list(store.WORKTREES.iterdir())  # the rest of the cleanup still ran

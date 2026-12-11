@@ -113,6 +113,8 @@ class FakeTern:
         self.submitted: list[tuple[int, str]] = []
         self.pressed: list[tuple[int, list[str]]] = []
         self.closed: list[int] = []
+        self.closed_in: list[tuple[int, str | None]] = []  # (block, the window it was closed in)
+        self.window = ""  # the window its tabs are made in
         self.gate = True  # a desk agent's confirm_gate.ts loads; False: omp starts without it, as it does when it fails to
         self._next = 100
 
@@ -135,7 +137,7 @@ class FakeTern:
             while "=" in command[0]:
                 name, _, value = command.pop(0).partition("=")
                 env[name] = value
-        block = self.add(Path(command[0]).name, cwd=str(cwd))
+        block = self.add(Path(command[0]).name, cwd=str(cwd), window=self.window)
         if self.gate and "-e" in command and command[command.index("-e") + 1].endswith("confirm_gate.ts"):
             # What the gate does once omp has loaded it: say that the session started, with the pid of the process it is in.
             agent = env["AGENT_BRIDGE_AGENT"]
@@ -157,6 +159,7 @@ class FakeTern:
 
     def close(self, block, window) -> bool:
         self.closed.append(block)
+        self.closed_in.append((block, window))
         return self.blocks.pop(block, None) is not None
 
 

@@ -161,3 +161,7 @@
   or has no window; the bot logs the outage once (and once when it is over), still handles the updates, answers what needs Tern with
   `⚠ Tern is not open: …`, and does not announce the agents it finds when Tern opens (a bot started with Tern closed takes them as its
   starting point). The periodic checks wait for Tern.
+- A start that fails once its tab exists (an agent whose record cannot be saved, a desk agent whose task cannot be given) closes that
+  tab in the window it is in, looked up like everywhere else: the cleanup passed no window, which outside a Tern pane is the CLI's
+  default, not the window `spawn_tab` chose, so the tab stayed. When Tern cannot be read the tab stays and the start's own error is
+  the one reported.

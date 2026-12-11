@@ -308,6 +308,19 @@ def launch(t: dict, message: str | None, resume: bool) -> None:
     store.save(t)
 
 
+def _close_failed_tab(t: dict) -> None:
+    """Close the tab of an agent whose start failed. A block id is only valid in its own window, so the window is looked up as
+    everywhere else (outside a Tern pane the CLI's default window is not the one `spawn_tab` chose). When Tern cannot be read the
+    tab stays, and the start's own error is the one to report."""
+    if t["block"] is None:
+        return
+    try:
+        window = agents.window(t, tern.scan())
+    except RuntimeError:
+        return
+    tern.close(t["block"], window)
+
+
 def _prepare_desk() -> None:
     """What a desk agent's launch needs on disk: its directory, the one its requests go through, and the omp overlay that
     lets a tool call wait for the user's phone (omp's default of 30 s would refuse the call first) and turns Auto-QA off."""
@@ -482,8 +495,7 @@ def start_agent(
         launch(t, task, resume=False)
     except Exception:
         # Nothing has run in the copy yet, so removing it cannot lose work.
-        if t["block"] is not None:
-            tern.close(t["block"], None)
+        _close_failed_tab(t)
         if isolation:
             checkouts.remove(isolation, repo_root, cwd, name, branch, force=True)
         if t["session_dir"]:
@@ -539,8 +551,7 @@ def _start_desk_agent(
         Path(t["session_dir"]).mkdir(parents=True, exist_ok=True)
         launch(t, task, resume=False)
     except Exception:
-        if t["block"] is not None:
-            tern.close(t["block"], None)
+        _close_failed_tab(t)
         shutil.rmtree(t["session_dir"], ignore_errors=True)
         store.forget(name)
         raise

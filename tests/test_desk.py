@@ -316,3 +316,22 @@ def test_a_tern_that_cannot_say_has_no_foreground_pid(monkeypatch):
     monkeypatch.setattr(tern, "tern", refuse)
 
     assert tern.foreground_pid(7, None) is None and tern.foreground(7, None) == []
+
+
+def test_the_tab_of_a_desk_agent_whose_start_fails_after_its_tab_exists_is_closed_in_the_window_it_is_in(
+    state, fake_tern, monkeypatch
+):
+    fake_tern.window = "3"  # a block id is only valid in its own window, and outside a Tern pane that is not the CLI's default
+    real_save = store.save
+
+    def save(t):
+        if t.get("block") is not None:
+            raise RuntimeError("disk full")
+        real_save(t)
+
+    monkeypatch.setattr(store, "save", save)
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        start_desk(name="desk")
+
+    assert fake_tern.closed_in == [(fake_tern.closed[0], "3")]
