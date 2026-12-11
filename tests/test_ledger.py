@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 
 import pytest
@@ -73,6 +74,33 @@ def test_usage_sums_main_session_subagents_and_side_calls_and_counts_a_forked_en
     assert total.cost_usd == pytest.approx(3.75)
     assert total.tokens == {"input": 10 * 3 + 1, "output": 5 * 3 + 1, "cache_read": 300, "cache_write": 3000}
     assert total.models == ["acme/mid-1", "other/big-1"]
+
+
+def test_usage_since_counts_what_was_recorded_after_it_each_entry_by_its_own_time(tmp_path):
+    main, sub = tmp_path / "main.jsonl", tmp_path / "main" / "sub.jsonl"
+    side = {"type": "model_usage", "id": "side", "timestamp": "2026-12-10T10:00:01.000Z", "usage": {"cost": {"total": 0.25}}}
+    write_session(
+        main,
+        spend(1.0, "a") | {"timestamp": "2026-12-09T10:00:00.000Z"},
+        spend(2.0, "b") | {"timestamp": "2026-12-10T10:00:00.000Z"},
+        side,
+        spend(4.0, "untimed"),
+    )
+    # The subagent repeats entry "a" with its cost zeroed: the entry that carries the cost, and its time, count.
+    write_session(
+        sub,
+        spend(0.0, "a") | {"timestamp": "2026-12-09T10:00:00.000Z"},
+        spend(0.5, "c") | {"timestamp": "2026-12-11T09:00:00.000Z"},
+    )
+    files = usage.files(None, str(main))
+    since = datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp()
+
+    assert usage.read(files).cost_usd == pytest.approx(7.75)
+    assert usage.read(files, since).cost_usd == pytest.approx(
+        2.75
+    )  # b, the side call and c; "a" is older, "untimed" cannot be placed
+    os.utime(main, (0, 0))  # a transcript nothing was written to since is not even read
+    assert usage.read(files, since).cost_usd == pytest.approx(0.5)
 
 
 def test_an_unreadable_transcript_is_an_error_not_a_smaller_total(tmp_path):

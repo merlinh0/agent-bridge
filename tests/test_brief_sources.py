@@ -1,0 +1,464 @@
+"""What the brief reads: pull requests from gh, Slack and Linear from a read-only omp run, the agents from agent-bridge's own state."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from brief_world import GH, LINEAR_URL, NOW, OMP, World, item, pr
+from conftest import say
+
+from agent_bridge import agents, server, store, tern
+from agent_bridge import brief_sources as sources
+
+LOGINS = ("merlin-naboo", "sashabriffaux-png", "merlinh0")
+SLACK_ID = "D012AB3CD:1733900000.123456"
+
+
+def read(world: World, logins=LOGINS) -> sources.Read:
+    return sources.read_github(world, GH, {}, logins, world.token)
+
+
+def asked(world: World, *nodes: dict, account: str = "merlin-naboo") -> None:
+    world.search[(account, "review-requested")] = [list(nodes)]
+
+
+def mine(world: World, *nodes: dict, account: str = "merlinh0") -> None:
+    world.search[(account, "author")] = [list(nodes)]
+
+
+# --- GitHub ------------------------------------------------------------------------------------------------------------
+
+
+def test_a_pull_request_is_the_users_when_they_wrote_it_or_are_asked_to_review_it_by_name():
+    world = World()
+    mine(world, pr(1), pr(2, author="someone-else"))  # a search that returned another author's: not theirs
+    asked(world, pr(3, author="claire", asked=["Merlin-Naboo"]), pr(4, author="claire", teams=["reviewers"]))
+
+    done = read(world)
+
+    assert done.failure is None
+    assert {i.id: (i.status, i.waiting) for i in done.items} == {
+        "acme/app#1": ("yours, CI green", False),
+        "acme/app#3": ("review requested, CI green", True),  # logins are not case-sensitive; a team's request names nobody
+    }
+
+
+def test_what_waits_on_the_user_is_a_review_asked_of_them_or_red_ci_on_their_own_pull_request():
+    world = World()
+    mine(
+        world,
+        pr(1, ci="FAILURE", failed=["lint"]),
+        pr(2, ci="PENDING"),
+        pr(3, decision="CHANGES_REQUESTED"),
+        pr(4, ci=None, draft=True),
+    )
+    asked(world, pr(5, author="claire", asked=["merlin-naboo"], ci="FAILURE", failed=["lint"]))
+
+    statuses = {i.id: (i.status, i.waiting) for i in read(world).items}
+
+    assert statuses == {
+        "acme/app#1": ("yours, CI red: lint", True),
+        "acme/app#2": ("yours, CI pending", False),
+        "acme/app#3": ("yours, CI green, changes requested", False),
+        "acme/app#4": ("yours, draft", False),  # no checks at all: nothing is said about CI
+        "acme/app#5": ("review requested, CI red: lint", True),
+    }
+
+
+def test_red_ci_lists_each_failing_check_once_three_at_most_and_the_rollup_alone_can_turn_it_red():
+    world = World()
+    mine(world, pr(1, ci="FAILURE", failed=["a", "b", "a", "c", "d", "e"]), pr(2, ci="ERROR"))
+
+    statuses = {i.id: i.status for i in read(world).items}
+
+    assert statuses == {"acme/app#1": "yours, CI red: a, b, c +2", "acme/app#2": "yours, CI red"}
+
+
+def test_the_same_pull_request_seen_by_two_of_the_accounts_is_one_item_with_both_roles():
+    world = World()
+    node = pr(1, author="merlin-naboo", asked=["sashabriffaux-png"])
+    world.search[("merlin-naboo", "author")] = [[node]]
+    world.search[("sashabriffaux-png", "review-requested")] = [[node]]
+
+    (only,) = read(world).items
+
+    assert (only.id, only.status, only.waiting, only.via) == (
+        "acme/app#1",
+        "yours, review requested, CI green",
+        True,
+        "merlin-naboo",
+    )
+
+
+def test_a_search_is_read_to_its_last_page_and_one_that_never_ends_is_a_failure_not_a_short_list():
+    world = World()
+    world.search[("merlinh0", "author")] = [[pr(1)], [pr(2)], [pr(3)]]
+    assert [i.id for i in read(world).items] == ["acme/app#1", "acme/app#2", "acme/app#3"]
+
+    world.search[("merlinh0", "author")] = [[pr(n)] for n in range(1, 20)]
+    done = read(world)
+    assert done.failure == "merlinh0: more than 300 pull requests match 'is:pr is:open author:merlinh0': not read"
+
+
+def test_an_account_that_cannot_be_read_is_named_and_the_others_are_still_read():
+    world = World()
+    mine(world, pr(1))
+    world.gh_failures["sashabriffaux-png"] = "gh: HTTP 401: Bad credentials"
+    world.gh_failures["merlin-naboo"] = "no login for merlin-naboo"
+
+    done = read(world)
+
+    assert [i.id for i in done.items] == ["acme/app#1"]
+    assert (
+        done.failure
+        == "merlin-naboo: gh has no login for merlin-naboo; sashabriffaux-png: gh: HTTP 401: Bad credentials (exit 1)"
+    )
+
+
+def test_an_answer_that_is_not_what_graphql_gives_is_a_failure_that_says_so():
+    world = World()
+    node = pr(1)
+    del node["reviewRequests"]
+    mine(world, node)
+
+    done = read(world)
+
+    assert done.items == [] and done.failure.startswith("merlinh0: unexpected answer from gh (KeyError: 'reviewRequests')")
+    assert sources.read_github(world, None, {}, LOGINS, world.token).failure.startswith("gh not found")
+
+
+def test_each_account_is_read_with_its_own_token_and_the_token_never_reaches_a_command_line():
+    world = World()
+
+    read(world)
+
+    gh_calls = [c for c in world.calls if c[0] == GH]
+    assert len(gh_calls) == 6 and not any(
+        "tok-" in arg for call in gh_calls for arg in call
+    )  # two searches for each of three accounts
+
+
+def test_a_pull_request_is_read_again_by_the_account_that_saw_it_and_what_is_not_open_is_closed():
+    world = World()
+    mine(world, pr(1), pr(2), pr(3), pr(4))
+    items = read(world).items
+    world.nodes.update(
+        {"PR_acme/app_2": pr(2, state="CLOSED"), "PR_acme/app_3": None, "PR_acme/app_4": pr(4, ci="FAILURE", failed=["x"])}
+    )
+
+    open_now, closed, unverified = sources.recheck_github(world, GH, {}, LOGINS, items, world.token)
+
+    assert set(open_now) == {"acme/app#1", "acme/app#4"} and open_now["acme/app#4"].status == "yours, CI red: x"
+    assert closed == {"acme/app#2"} and unverified == {"acme/app#3": "GitHub no longer shows it to merlinh0"}
+
+
+def test_a_review_that_was_given_since_is_no_longer_a_pull_request_the_user_is_asked_about():
+    world = World()
+    asked(world, pr(1, author="claire", asked=["merlin-naboo"]))
+    items = read(world).items
+    world.nodes["PR_acme/app_1"] = pr(1, author="claire", asked=[])  # the request is gone once the review is in
+
+    open_now, closed, unverified = sources.recheck_github(world, GH, {}, LOGINS, items, world.token)
+
+    assert open_now == {} and closed == {"acme/app#1"} and unverified == {}
+
+
+# --- Slack and Linear, through omp ----------------------------------------------------------------------------------
+
+
+def read_omp(world: World, **changes):
+    args = {
+        "source": "slack",
+        "server": "slack",
+        "prompt": "P",
+        "model": "acme/mid-1",
+        "thinking": "medium",
+        "budget": 0.5,
+        **changes,
+    }
+    return sources.read_omp(world, OMP, {"KEEP": "1", "AGENT_BRIDGE_AGENT": "desk", "AGENT_BRIDGE_CONFIRM_DIR": "/x"}, **args)
+
+
+def test_the_omp_run_has_no_built_in_tool_one_server_and_a_gate_that_cannot_ask(state):
+    world = World()
+    world.omp_answers["slack"] = (0, json.dumps([item("slack", SLACK_ID, "Hello", "dm")]), 0.07, True)
+
+    items, cost = read_omp(world)
+
+    (call,) = world.omp_calls
+    argv = call["argv"]
+    assert argv[:2] == [OMP, "-p"] and argv[-1] == "P"  # print mode, the prompt as the last argument
+    assert argv[argv.index("--tools") + 1] == ""  # not one built-in tool
+    assert argv[argv.index("--only-mcp") + 1] == "slack"
+    assert Path(argv[argv.index("--trusted-extension") + 1]) == server.CONFIRM_GATE  # a gate that fails to load stops omp
+    assert "-e" not in argv and "--extension" not in argv and "--hook" not in argv  # which `-e` would not do
+    assert argv[argv.index("--approval-mode") + 1] == "write" and "--auto-approve" not in argv
+    assert argv[argv.index("--max-cost") + 1] == "0.5000" and argv[argv.index("--model") + 1] == "acme/mid-1"
+    assert argv[argv.index("--thinking") + 1] == "medium" and "--no-title" in argv and "--no-context-files" in argv
+    assert (
+        call["env"]["AGENT_BRIDGE_GATE_MODE"] == "read-only" and call["env"]["PI_AUTO_QA"] == "0" and call["env"]["KEEP"] == "1"
+    )
+    assert (
+        "AGENT_BRIDGE_AGENT" not in call["env"] and "AGENT_BRIDGE_CONFIRM_DIR" not in call["env"]
+    )  # nobody to ask, no request file
+    assert "autoqa: false" in call["overlay"]
+    assert call["cwd_existed"] and not Path(call["cwd"]).exists()  # its own directory, and what Slack said is not kept
+    assert [i.id for i in items] == [SLACK_ID] and cost == 0.07
+
+
+def test_the_model_flags_are_left_out_when_the_preferences_name_no_model(state):
+    world = World()
+
+    read_omp(world, model=None, thinking=None)
+
+    assert "--model" not in world.omp_calls[0]["argv"] and "--thinking" not in world.omp_calls[0]["argv"]
+
+
+@pytest.mark.parametrize(
+    ("code", "out", "worked", "why"),
+    [
+        (3, "Cost cap reached", True, r"^stopped at its spending cap \(\$0.50\)$"),
+        (1, "", True, r"^omp failed: error: it went wrong \(exit 1\)$"),
+        (0, "I could not reach Slack, sorry.", True, "^the answer is not a JSON array$"),
+        (0, '{"items": []}', True, "^the answer is not a JSON array of at most 100 items$"),
+        (0, "[]", False, r"^no slack tool call worked \(is its login still valid in omp\?\)$"),
+        (0, json.dumps([item("slack", SLACK_ID)] * 2), True, r"repeats D012AB3CD"),
+    ],
+)
+def test_an_omp_run_that_failed_or_cannot_be_trusted_is_a_failure_with_its_reason_and_its_cost(state, code, out, worked, why):
+    world = World()
+    world.omp_answers["slack"] = (code, out, 0.04, worked)
+
+    with pytest.raises(sources.SourceError, match=why) as caught:
+        read_omp(world)
+
+    assert caught.value.cost == 0.04  # what it spent is counted whether or not it worked
+
+
+def test_an_omp_that_is_not_there_or_has_no_budget_is_never_started(state):
+    world = World()
+
+    with pytest.raises(sources.SourceError, match="omp not found"):
+        sources.read_omp(world, None, {}, source="slack", server="slack", prompt="P", model=None, thinking=None, budget=0.5)
+    with pytest.raises(sources.SourceError, match="budget of this run is spent"):
+        read_omp(world, budget=0)
+
+    assert world.calls == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (item("slack", SLACK_ID) | {"extra": 1}, "it is not an object with exactly"),
+        ({k: v for k, v in item("slack", SLACK_ID).items() if k != "at"}, "it is not an object with exactly"),
+        (item("linear", "NAB-1"), "its source is 'linear', not 'slack'"),
+        (item("slack", "general"), "'general' is not a slack id"),
+        (item("slack", SLACK_ID) | {"waiting_on_user": "yes"}, "waiting_on_user is not true or false"),
+        (item("slack", SLACK_ID) | {"title": " "}, "no title or no status"),
+        (item("slack", SLACK_ID) | {"at": "2026-12-11T07:12:00"}, "its time is not ISO 8601 with an offset"),
+        (item("slack", SLACK_ID) | {"at": 1733900000}, "its time is not ISO 8601 with an offset"),
+        (item("slack", SLACK_ID, url="http://acme.slack.com/x"), "its url is not an https link on slack.com"),
+        (item("slack", SLACK_ID, url="https://slack.com.evil.example/x"), "its url is not an https link on slack.com"),
+        (item("slack", SLACK_ID, url="https://slack.com@evil.example/x"), "its url is not an https link on slack.com"),
+        (item("slack", SLACK_ID, url="https://user:pw@acme.slack.com/x"), "its url is not an https link on slack.com"),
+        (item("slack", SLACK_ID, url="https://acme.slack.com/a b"), "its url is not an https link on slack.com"),
+        (
+            item("slack", SLACK_ID, url="https://acme.slack.com/" + "a" * 600),
+            "its url is not an https link on slack.com",
+        ),  # Telegram's limit
+        ("a string", "it is not an object with exactly"),
+    ],
+)
+def test_one_element_that_is_not_what_was_asked_makes_the_whole_answer_unusable(answer, why):
+    with pytest.raises(sources.SourceError, match=why):
+        sources.parse_answer(json.dumps([item("slack", "C012AB3CD:1733900001.000100"), answer]), "slack")
+
+
+def test_an_answer_in_a_code_fence_is_read_and_the_text_in_it_is_cleaned():
+    text = (
+        "```json\n"
+        + json.dumps([item("linear", "NAB-12", "Fix\tlogin\n\u200b now", "In  Progress", False, "2026-12-11T08:00:00+01:00")])
+        + "\n```"
+    )
+
+    (only,) = sources.parse_answer(text, "linear")
+
+    assert (only.title, only.status, only.waiting, only.url) == ("Fix login ⟨U+200B⟩ now", "In Progress", False, LINEAR_URL)
+    assert only.at == datetime(2026, 12, 11, 7, 0, tzinfo=timezone.utc)  # any offset, kept as UTC
+    assert sources.parse_answer("[]", "linear") == []
+
+
+def test_the_proof_that_a_server_was_read_is_a_call_of_its_tools_that_did_not_fail(tmp_path):
+    (tmp_path / "sub").mkdir()
+    lines = [
+        {"type": "message", "message": {"role": "toolResult", "toolName": "mcp__slack_search_public", "isError": True}},  # failed
+        {
+            "type": "message",
+            "message": {"role": "toolResult", "toolName": "mcp__linear_whoami", "isError": False},
+        },  # another server
+        {"type": "message", "message": {"role": "assistant", "content": "mcp__slack_search_public"}},  # a claim is not a call
+        {"type": "message", "message": {"role": "toolResult", "toolName": "mcp__my_server_read", "isError": False}},
+    ]
+    (tmp_path / "sub" / "s.jsonl").write_text("".join(json.dumps(e) + "\nnot json\n" for e in lines), encoding="utf-8")
+
+    assert sources.mcp_calls_that_worked(tmp_path, "slack") == 0
+    assert sources.mcp_calls_that_worked(tmp_path, "linear") == 1
+    assert sources.mcp_calls_that_worked(tmp_path, "My-Server") == 1  # omp spells a server's tools in lower case with underscores
+
+
+def test_spawn_returns_what_a_command_did_and_never_raises_for_one_that_did_not_run():
+    done = sources.spawn(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"])
+    assert done == sources.Done(3, "out\n", "err\n")
+    assert sources.spawn(["/bin/sh", "-c", "exec sleep 5"], timeout=0.2) == sources.Done(
+        sources.TIMED_OUT, "", "timed out after 0 s"
+    )
+    assert sources.spawn(["/nonexistent/program"]).code == 127
+    assert sources.spawn(["/bin/sh", "-c", "cat; echo end"]).out == "end\n"  # nothing waits on stdin
+
+
+# --- the user's agents -------------------------------------------------------------------------------------------------
+
+
+def make_agent(name: str, written: datetime, *messages: tuple[str, str | None, str], **fields) -> dict:
+    session_dir = store.SESSIONS / name
+    session_dir.mkdir(parents=True)
+    agent = {
+        "name": name, "engine": "omp", "role": None, "repo": "/r", "cwd": "/r", "branch": f"agent/{name}", "created_at": 1.0,
+        "session_dir": str(session_dir), "block": None, "task": f"Do {name}", **fields,
+    }  # fmt: skip
+    store.save(agent)
+    for role, stop, text in messages:
+        say(agent, role, stop, text)
+    if messages:
+        os.utime(session_dir / "session.jsonl", (written.timestamp(), written.timestamp()))
+    return agent
+
+
+def spend(agent: dict, cost: float, at: str, entry_id: str) -> None:
+    entry = {
+        "type": "message",
+        "id": entry_id,
+        "timestamp": at,
+        "message": {"role": "assistant", "stopReason": "stop", "usage": {"cost": {"total": cost}}},
+    }
+    with (Path(agent["session_dir"]) / "session.jsonl").open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def agent_items(since: datetime | None = None) -> dict[str, sources.Item]:
+    done = sources.read_agents(NOW, since)
+    assert done.failure is None, done.failure
+    return {i.id: i for i in done.items}
+
+
+def test_an_agent_that_finished_waits_for_the_user_and_says_what_it_did_and_what_it_cost(state, fake_tern):
+    agent = make_agent("fix-cache", NOW - timedelta(hours=2))
+    spend(agent, 0.40, "2026-12-10T08:00:00Z", "old")
+    spend(agent, 0.25, "2026-12-11T05:00:00Z", "new")
+    say(agent, "assistant", "stop", "Done.\n\n## Report\nFixed the cache key; 3 files changed.\nMore detail.")
+    os.utime(Path(agent["session_dir"]) / "session.jsonl", ((NOW - timedelta(hours=2)).timestamp(),) * 2)
+    since = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+
+    first, later = agent_items()["fix-cache"], agent_items(since)["fix-cache"]
+
+    assert (first.status, first.waiting, first.fresh, first.detail) == ("waits for you", True, True, "$0.65 in all")
+    assert (later.title, later.detail, later.fresh) == (
+        "Fixed the cache key; 3 files changed.",
+        "$0.25 since the last brief",
+        True,
+    )
+    assert agent_items(NOW - timedelta(hours=1))["fix-cache"].fresh is False  # nothing happened since the last brief
+
+
+def test_an_agent_that_works_does_not_wait_and_one_whose_tab_died_mid_turn_does(state, fake_tern):
+    working = make_agent("live", NOW, ("user", None, "go"), ("assistant", "toolUse", "reading"), block=fake_tern.add("omp"))
+    dead = make_agent("dead", NOW, ("user", None, "go"), ("assistant", "toolUse", "reading"), block=999)
+
+    items = agent_items()
+
+    assert (items["live"].status, items["live"].waiting) == ("working", False)
+    assert (items["dead"].status, items["dead"].waiting) == ("stopped mid-turn", True)
+    assert working["name"] and dead["name"]
+
+
+def test_without_tern_a_turn_that_is_not_finished_is_not_called_working(state, monkeypatch):
+    make_agent("a", NOW, ("user", None, "go"), ("assistant", "toolUse", "reading"))
+    make_agent("b", NOW, ("assistant", "stop", "Done."))
+    monkeypatch.setattr(tern, "scan", lambda: (_ for _ in ()).throw(RuntimeError("Tern is not running")))
+
+    items = agent_items()
+
+    assert items["a"].status == "turn not finished (Tern is not running: not checked)" and items["a"].waiting is False
+    assert items["b"].status == "waits for you" and items["b"].waiting is True  # the transcript alone says a turn ended
+
+
+def test_the_orchestrator_is_not_an_agent_to_report_and_a_desk_agent_that_answered_waits_for_nothing(state, fake_tern):
+    make_agent("orchestrator", NOW, ("assistant", "stop", "Hi"), role="orchestrator")
+    make_agent("desk", NOW, ("assistant", "stop", "## Report\nThree open tickets."), role="desk", branch=None)
+
+    items = agent_items()
+
+    assert list(items) == ["desk"] and items["desk"].waiting is False and items["desk"].title == "Three open tickets."
+
+
+def test_a_shipped_agent_says_its_pull_request_and_one_that_is_merged_waits_for_nothing(state, fake_tern, monkeypatch):
+    make_agent("red", NOW, ("assistant", "stop", "Done."), shipped_at=1.0)
+    make_agent("merged", NOW, ("assistant", "stop", "Done."), shipped_at=1.0)
+    make_agent("blind", NOW, ("assistant", "stop", "Done."), shipped_at=1.0)
+    check = {"name": "lint", "state": "failure", "url": None}
+    prs = {
+        "agent/red": {
+            "number": 7,
+            "url": "https://github.com/a/b/pull/7",
+            "state": "open",
+            "draft": True,
+            "checks": [check],
+            "conflicts": True,
+        },
+        "agent/merged": {
+            "number": 8,
+            "url": "https://github.com/a/b/pull/8",
+            "state": "merged",
+            "draft": False,
+            "checks": [],
+            "conflicts": False,
+        },
+    }
+
+    def pr_status(t):
+        if t["branch"] not in prs:
+            raise RuntimeError("gh failed (1): HTTP 502")
+        return prs[t["branch"]]
+
+    monkeypatch.setattr(agents, "pr_status", pr_status)
+
+    items = agent_items()
+
+    assert items["red"].status == "waits for you, PR #7 draft, CI red: lint, conflicts" and items["red"].waiting is True
+    assert items["red"].url == "https://github.com/a/b/pull/7"
+    assert items["merged"].status == "waits for you, PR #8 merged" and items["merged"].waiting is False
+    assert (
+        items["blind"].status == "waits for you, PR not read (gh failed (1): HTTP 502)" and items["blind"].waiting is True
+    )  # no claim made
+
+
+def test_an_agent_whose_record_cannot_be_read_is_named_and_the_others_are_still_reported(state, fake_tern):
+    make_agent("good", NOW, ("assistant", "stop", "Done."))
+    store.save({"name": "bad", "created_at": 2.0})  # a record with no engine: an agent-bridge from before, or a hand edit
+
+    done = sources.read_agents(NOW, None)
+
+    assert [i.id for i in done.items] == ["good"] and done.failure == "bad: KeyError: 'engine'"
+
+
+def test_records_that_cannot_even_be_listed_make_the_whole_source_unavailable_not_empty(state, fake_tern):
+    make_agent("good", NOW, ("assistant", "stop", "Done."))
+    store.save({"name": "odd", "engine": "omp", "created_at": "yesterday"})  # cannot be sorted with the others
+
+    done = sources.read_agents(NOW, None)
+
+    assert done.items == [] and done.failure.startswith("the agents' records cannot be read (TypeError: ")

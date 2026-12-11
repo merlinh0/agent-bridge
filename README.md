@@ -33,6 +33,7 @@ flowchart LR
 - **Live view.** Every agent is a normal Tern tab: watch it work, or type into it yourself.
 - **An Agents panel in Tern.** The optional [Tern plugin](tern-plugin/) lists your agents with their state, model and report, jumps to an agent's tab, shows its diff, and adds a widget counting them.
 - **Desk agents for Slack, Linear, HubSpot and the web.** From Telegram, an agent with no repository uses the MCP servers you configured in omp and web search: it reads freely, and anything that sends or changes something, or fetches a web address, waits for your **Envoyer** on the phone. See [Telegram](#telegram).
+- **A daily brief on Telegram.** Every weekday morning, one message with what waits on you (pull requests, reviews, red CI, Slack, Linear, your agents), from a job that launchd runs without the bot. See [Daily brief](#daily-brief).
 
 ## Quick start
 
@@ -259,11 +260,69 @@ It reads only. Days are Europe/Paris and the window is `[since, until)`; an agen
 
 The bot posts a digest once per ISO week in the main thread: from Monday 09:00 Europe/Paris, at its first check, or at the first start later that week if it was down (the week is remembered in `telegram.json`). It covers the last full week against the one before: merged PRs, cost per merged PR, fix share, spend, the three costliest agents, and the agents waiting on you (idle or stalled). If the ledger cannot be read the bot says so once and tries again at the next check. The ledger is written by the MCP server and the bot, with no bot needed to read it.
 
+## Daily brief
+
+Every weekday morning, one Telegram message with what waits on you: your pull requests, the reviews asked of you, red CI, the Slack messages and Linear issues that need you, and your agents. A job that launchd starts sends it, so it needs neither the bot nor Tern to be running.
+
+```sh
+agent-bridge brief install         # writes ~/.agent-bridge/brief.json if it is missing, then schedules the job
+agent-bridge brief status          # will it come? what did the last run do?
+agent-bridge brief run --dry-run   # prints the brief; sends nothing and writes no state
+agent-bridge brief run             # posts it now (once per date)
+agent-bridge brief remove          # unschedules it; brief.json and the state are kept
+```
+
+It needs the bot paired once (`agent-bridge telegram`), its token in the Keychain (read at each run, the way the bot reads it), `gh` logged in to each account you list, and omp logged in to the Slack and Linear MCP servers you list.
+
+**What you choose: `~/.agent-bridge/brief.json`.** It is yours alone: the job never writes it. `install` writes this template when the file is missing, and never overwrites it; edit it, then run `install` again so that launchd follows. A missing or invalid file is never replaced by defaults: the run says so in Telegram (once a day) and stops.
+
+```json
+{
+  "time": "08:30",
+  "days": ["mon", "tue", "wed", "thu", "fri"],
+  "timezone": "Europe/Paris",
+  "max_lines": 15,
+  "max_cost": 0.5,
+  "model": "auto:fast",
+  "sources": {
+    "github": { "accounts": ["merlin-naboo", "sashabriffaux-png", "merlinh0"] },
+    "slack": { "mcp_server": "slack", "lookback_days": 7 },
+    "linear": { "mcp_server": "linear" },
+    "agents": {}
+  }
+}
+```
+
+- `time`, `days`, `timezone`: when launchd starts the job. launchd runs on the Mac's clock, so `install` refuses when the Mac is set to another zone. A run missed because the Mac slept happens once when it wakes; a day it was off is not made up.
+- `max_lines`: at most this many lines in the message, the header included (at least 6).
+- `max_cost`: required. USD for the whole brief, passed to `omp --max-cost`: the Linear read gets what the Slack read left. 0.50 is a ceiling, not a measurement.
+- `model`: the model of the Slack and Linear reads (an omp selector, or `auto:fast`, `auto:balanced`, `auto:frontier`); left out, omp's own default (the model policy's pick, when `config.json` has an allowlist). A dry run on 2026-12-11 cost $0.03 for both reads on `auto:fast`; the Slack read alone went past $0.50 on `auto:balanced` at medium thinking.
+- `sources`: which of `github` (`accounts`), `slack` (`mcp_server`, and `lookback_days`: how far back a mention or a direct message still counts), `linear` (`mcp_server`) and `agents` to read. A source that is not listed is not read.
+
+**What it says.** One message to the paired chat's main thread, the header first, one line per item, a link on each item.
+- **GitHub** is read with `gh`, each account with its own token, by plain code: your open pull requests, those you are asked to review by name (not through a team), and the CI of each. A review asked of you waits on you, and so does red CI on your own pull request.
+- **Slack** (mentions of you, and direct messages you have not answered) and **Linear** (your issues In Progress or Blocked) are read by an omp run each, the only place a model is used.
+- **Agents** come from agent-bridge's own state: each agent's last report, its pull request (state, CI, conflicts), what it cost since the last brief, and whether it waits for you (its turn ended, and its pull request is not merged or closed; a desk agent that has answered waits for nothing).
+- An item earns a line when it is new, when its status is not the one the last brief gave it (for an agent: when it did something since), or when it waits on you today. What waited yesterday and still does is one line ending `still waiting, day 3`. What is known, unchanged and not waiting earns none, and what closed (merged, answered, done) is dropped. Past `max_lines` each source gets lines in turn, and the rest is a line `+12 more (7 waiting on you)`.
+- A source that could not be read is not "nothing": the brief ends with `Slack unavailable this run: <reason>`, keeps that source's bookmark and ledger, and never says "nothing new" about it.
+- Just before it is sent, every pull request on a line is read again, live: one that merged or was reviewed since is dropped, the line says what is true now, and one that cannot be read again is left out and named. Nothing is asserted that was not verified.
+
+**What it remembers: `brief-state.json`**, in the state directory, written only by the job:
+- a **bookmark** per source: the time of the newest item read when a brief last went out. It moves only after Telegram confirmed the brief, and only when no line of that source was cut; a source that failed keeps it. It is the "since" of the agents' report; GitHub, Slack and Linear are read as they are now, so for them it is a record.
+- a **ledger** of what the brief reported (not the agent ledger above), per source: a stable id (`owner/repo#12`, a Slack `channel:ts`, a Linear identifier, an agent's name), its last status, the first and last date. Only what a brief said enters it, and it changes only after Telegram confirmed.
+- a **run record** per date: `sending` before the call, then `sent` with Telegram's message id.
+
+**Sending is idempotent per date.** A run that finds `sent` for today does nothing. One that finds `sending` with no id cannot know whether the brief went out (it ended inside Telegram's call), so it posts a short note and no second brief. When Telegram answers with an error (a 4xx) nothing was posted: the record says `failed` and the next run tries again; when it does not answer, or answers with a 5xx, the brief may be in the chat, so the next run posts the note. Two runs at once cannot both send (`brief.lock`). `brief run` prints one line to launchd's `brief.log`, never the brief.
+
+**How Slack and Linear are read without being able to write.** One omp run in print mode per source, with: no built-in tool (`--tools ""`), only that MCP server (`--only-mcp`), no approval to answer, no skills, rules or context files, a session in a temporary directory that is deleted afterwards, and the desk agents' gate (`confirm_gate.ts`) in read-only mode, loaded with `--trusted-extension`, which stops omp before the model is called when the gate cannot load (`-e` would go on without it). In that mode the gate runs the MCP tools it can tell are reads, refuses everything else at once, and asks nobody (`AGENT_BRIDGE_GATE_MODE=read-only`). The prompt asks for a strict JSON list of `{source, id, title, url, status, waiting_on_user, at}`; one element that is not exactly that (an `https` link on `slack.com` or `linear.app`, a time with its offset, the id of that source) makes the whole read unusable, and what the tools return is data, cleaned to one visible line. An empty list counts only if a call of that server's tools worked: omp answers even when it could not connect.
+
+**Limits.** Slack and Linear are read by a model: it can overlook an item (it comes back as new the day it finds it again) or answer with invalid JSON (the source is then unavailable that day). A read tool that fetches an address could be made to fetch it, as for desk agents.
+
 ## Configuration
 
 | Environment variable | Default |
 |---|---|
-| `AGENT_BRIDGE_HOME` | `~/.agent-bridge` (tasks, worktrees, sessions, the desk agents' directory and their confirmation requests, `config.json`) |
+| `AGENT_BRIDGE_HOME` | `~/.agent-bridge` (tasks, worktrees, sessions, the desk agents' directory and their confirmation requests, `config.json`, the daily brief's `brief.json`, `brief-state.json` and `brief.log`) |
 | `AGENT_BRIDGE_ISOLATION` | ovnfs when installed, else git worktrees; `worktree` forces git worktrees |
 | `AGENT_BRIDGE_TERN_SESSION` | `agents` |
 | `AGENT_BRIDGE_TERN` / `AGENT_BRIDGE_OMP` / `AGENT_BRIDGE_CLAUDE` / `AGENT_BRIDGE_OVNFS` / `AGENT_BRIDGE_GH` / `AGENT_BRIDGE_FORGE` | auto-detected |
@@ -344,6 +403,9 @@ Run `agent-bridge doctor` first.
 | No `Auto` button on a pull request's lines | Its repository is not in `steward_auto` in `config.json`, or the list cannot be read (the bot logs why, once): see [Auto per repository](#configuration) |
 | Nothing arrives in the `forge` topic | `agent-bridge doctor` says whether forge is found; the bot and forge must see the same `$XDG_STATE_HOME` (else both use `~/.local/state/forge`), and the bot must have been restarted since this feature |
 | A forge item says `⚠ … To retry, run on the Mac: forge inbox apply <id>` | forge failed, or was stopped: the message says why, with its exit code. Fix that, then run the command (forge tries a failure again, and never a success twice), or tap the same button again when the buttons are still there |
+| No brief this morning | `agent-bridge brief status` says whether launchd has the job and how the last run ended; `~/.agent-bridge/brief.log` has what it printed. `Brief … not sent: …` in the chat says what to fix in `brief.json` |
+| `Slack unavailable this run: no slack tool call worked …` | omp's login to that MCP server is no longer valid: log in to it again in omp. The brief names the source every day until it reads again |
+| `agent-bridge brief install` refuses: "this Mac is set to …" | launchd runs on the Mac's clock: set the Mac to the `timezone` of `brief.json`, or change that |
 
 ## Development
 

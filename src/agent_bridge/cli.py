@@ -1,4 +1,4 @@
-"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | ledger | auto-approve | notify | telegram | voice`."""
+"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | ledger | auto-approve | notify | telegram | voice | brief`."""
 
 from __future__ import annotations
 
@@ -316,6 +316,20 @@ def _ends_on_signals() -> Iterator[None]:
             signal.signal(number, handler)
 
 
+def cmd_brief(args: argparse.Namespace) -> None:
+    """The daily brief on Telegram: `run` it now, or have launchd run it each morning (`install`, `remove`, `status`)."""
+    from . import brief, brief_schedule
+
+    if args.dry_run and args.action != "run":
+        raise ValueError("--dry-run belongs to `agent-bridge brief run`")
+    if args.action == "run":
+        brief.run(brief.live(), dry_run=args.dry_run)
+        return
+    scheduler = brief_schedule.live(server_command()[:-1])  # this installation's launcher, without `serve`
+    if code := getattr(scheduler, args.action)():
+        sys.exit(code)
+
+
 def cmd_voice(args: argparse.Namespace) -> None:
     """Set up local transcription of Telegram voice notes, or try it on an audio file."""
     from . import voice
@@ -390,6 +404,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("telegram", help="drive your agents from Telegram (runs in the foreground)")
     p.add_argument("--unpair", action="store_true", help="forget the paired Telegram account")
+    p = sub.add_parser("brief", help="the daily brief on Telegram: run it, or schedule it with launchd")
+    p.add_argument(
+        "action",
+        choices=["run", "install", "remove", "status"],
+        help="run: post it now; install, remove, status: the launchd job",
+    )
+    p.add_argument("--dry-run", action="store_true", help="run: print the brief; send nothing and write no state")
     p = sub.add_parser("voice", help="local transcription of Telegram voice notes (whisper.cpp)")
     p.add_argument("action", choices=["setup", "test"], help="setup: download the model; test: transcribe a file")
     p.add_argument("file", nargs="?", help="audio file for `test`")
@@ -406,6 +427,7 @@ def main(argv: list[str] | None = None) -> None:
         "notify": cmd_notify,
         "telegram": cmd_telegram,
         "voice": cmd_voice,
+        "brief": cmd_brief,
     }
     if args.cmd not in commands:
         from .server import run

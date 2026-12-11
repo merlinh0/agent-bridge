@@ -112,5 +112,19 @@
 - Telegram: a weekly digest in the main thread, once per ISO week (Monday from 09:00 Europe/Paris, or the first start that
   week): merged PRs, cost per merged PR against the week before, fix share, the three costliest agents, agents waiting
   on you. `pr_status` now also returns the pull request's `title` and `closed_at`.
+- `agent-bridge brief run | install | remove | status`: a daily brief on Telegram, from a launchd job that needs neither the bot
+  nor Tern. Weekdays at 08:30 (Europe/Paris) by the template `install` writes to `~/.agent-bridge/brief.json` (which the job never
+  writes, and which is never replaced by defaults: when it is missing or invalid the run says so in Telegram and stops): your
+  open pull requests, the reviews asked of you and red CI across your gh accounts (plain code, each account with its own token),
+  the Slack mentions and direct messages you have not answered, your Linear issues In Progress or Blocked (one omp run each:
+  no built-in tool, one MCP server, the desk gate in read-only mode loaded with `--trusted-extension`, strict JSON, an empty
+  answer counted only when a call of the server's tools worked), and your agents (last report, pull request, cost since the last
+  brief, whether they wait for you), in at most `max_lines` lines. An item earns a line when it is new, changed or waits on you
+  (`still waiting, day N`); closed items are dropped; every source gets lines in turn and the rest is a count line; a source
+  that could not be read keeps its bookmark and ledger and is named in a last line, never read as "nothing". Pull requests are
+  read again, live, just before sending. One brief per date: the run record says `sending` before the call and `sent` with
+  Telegram's message id after, the ledger and bookmarks change only then, a run that finds `sending` without an id posts a note
+  instead of a second brief. `max_cost` (USD, required) caps the omp reads of a whole brief. `--dry-run` prints the brief and
+  writes nothing. `install` refuses when the Mac is not set to the zone of `brief.json`.
 - `confirm_gate.ts` has a read-only mode (`AGENT_BRIDGE_GATE_MODE=read-only`) for runs nobody can answer: an MCP tool that reads
   runs, every other call is refused at once, and no request file is ever written.
