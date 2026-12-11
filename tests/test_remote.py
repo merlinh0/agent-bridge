@@ -92,6 +92,13 @@ class FakeApi:
         if method == "editMessageText":
             if params["message_id"] not in self.messages:
                 raise TelegramError(method, "HTTP 400: Bad Request: message to edit not found", 400)
+            shown = params["message_id"]
+            if (
+                self.messages[shown] == params["text"]
+                and self.markups.get(shown) == params.get("reply_markup", {}).get("inline_keyboard")
+                and self.entities.get(shown) == params.get("entities")
+            ):
+                raise TelegramError(method, "HTTP 400: Bad Request: message is not modified: it is exactly the same", 400)
             self.messages[params["message_id"]] = params["text"]
             if "reply_markup" in params:
                 self.markups[params["message_id"]] = params["reply_markup"]["inline_keyboard"]
@@ -3393,6 +3400,53 @@ def test_a_restarted_bot_says_the_apply_was_stopped_and_gives_the_buttons_back(a
     assert json.loads(settings.read_text())["applying"] == {}
     tap(again, api, f"approve:{rid}", posted, update_id=next(fresh_update))
     assert agents.applied == [rid, rid] and api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+
+
+def test_an_outcome_that_could_not_be_sent_is_tried_again_at_the_next_check_and_applying_does_not_stay(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    tap(b, api, f"approve:{rid}", settled=False)
+    for run in b.applying.values():
+        run.thread.join(15)  # forge ended
+    api.failing = {"editMessageText", "sendMessage"}  # Telegram is down when the bot comes to say how it ended
+
+    with pytest.raises(TelegramError):
+        b.tick()
+    assert api.messages[posted].endswith("⏳ applying…") and rid in b.applying  # nothing was said, and nothing is forgotten
+
+    api.failing = set()
+    b.tick()
+
+    assert api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+    assert json.loads(settings.read_text())["applying"] == {} and b.applying == {} and agents.applied == [rid]
+    b.tick()
+    assert api.messages[posted].count("✅") == 1
+
+
+def test_an_outcome_that_was_edited_before_the_state_could_be_saved_is_not_said_a_second_time(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    tap(b, api, f"approve:{rid}", settled=False)
+    for run in b.applying.values():
+        run.thread.join(15)
+    real_save, refused = b._save, []
+
+    def full_disk() -> None:
+        if rid not in b.settings.applying and not refused:  # the save that follows the edit, once
+            refused.append(1)
+            raise OSError(28, "No space left on device")
+        real_save()
+
+    b._save = full_disk  # type: ignore[method-assign]
+    with pytest.raises(OSError, match="No space left"):
+        b.tick()
+    assert api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"  # the edit had reached Telegram
+    said = len(api.sent())
+
+    b.tick()  # the same outcome again: Telegram says the message is not modified, which is as good as an edit
+
+    assert len(api.sent()) == said and api.messages[posted].count("✅") == 1
+    assert json.loads(settings.read_text())["applying"] == {} and b.applying == {}
 
 
 def test_a_bug_in_the_apply_is_said_and_never_leaves_the_message_applying(api, agents, settings):

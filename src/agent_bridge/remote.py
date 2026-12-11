@@ -1195,6 +1195,8 @@ class Bridge:
         except TelegramError as e:  # a second tap finds the message already edited
             if e.status in FATAL_STATUSES:
                 raise
+            if e.status == 400 and "message is not modified" in str(e).lower():
+                return True  # it already says this: the same edit, sent a second time
             self.log(f"Could not update a message ({e}).")
             return False
         return True
@@ -1357,15 +1359,23 @@ class Bridge:
             self.finished.put((rid, None, "", str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"))
 
     def _finish_applies(self) -> None:
-        """Say how each apply that ended went, on the message it was given on."""
+        """Say how each apply that ended went, on the message it was given on.
+
+        One that cannot be said now (Telegram refuses, the state cannot be saved) is put back and tried again at the next
+        check, and stays in `applying` until it is said: "⏳ applying…" must not stay on a message until the bot restarts.
+        """
         while True:
             try:
-                rid, code, err, error = self.finished.get_nowait()
+                ended = self.finished.get_nowait()
             except queue.Empty:
                 return
-            run = self.applying.pop(rid, None)
-            pending = self.settings.applying.get(rid)
-            self._settle_apply(rid, run.action if run else "approve", pending or {}, code, err, error)
+            rid, code, err, error = ended
+            try:
+                self._settle_apply(rid, self.applying[rid].action, self.settings.applying.get(rid) or {}, code, err, error)
+            except BaseException:
+                self.finished.put(ended)
+                raise
+            del self.applying[rid]
 
     def _settle_apply(self, rid: str, action: str, pending: dict, code: int | None, err: str, error: str) -> None:
         """The end of an apply, on its message. `error`: not run or stopped, so the answer is kept for a tap to finish."""
@@ -1392,8 +1402,13 @@ class Bridge:
         edited = bool(pending) and self._mark_confirmation(origin, "" if keep else status, buttons if keep else None)
         if keep or not edited:
             self._say_in_forge_topic(status)
-        self.settings.applying.pop(rid, None)
-        self._save()
+        record = self.settings.applying.pop(rid, None)
+        try:
+            self._save()
+        except BaseException:  # the record stays what the file says, for the next try
+            if record is not None:
+                self.settings.applying[rid] = record
+            raise
 
     def _recover_applies(self) -> None:
         """A bot that was stopped while forge applied an answer says, when it starts again, how that ended: forge's result if it
