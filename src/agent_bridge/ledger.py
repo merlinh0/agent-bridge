@@ -12,7 +12,8 @@ request changes state, by the Telegram bot for a live agent and by `settle` for 
 - ended_at: when the agent was last stopped, None while it has not been (an agent recorded on a pull request change);
   wall_seconds: ended_at - started_at.
 - outcome: `merged` or `closed` (its pull request), `shipped` (pull request open), `abandoned` (no pull request), `desk` (a
-  desk agent has none), `unknown` (gh could not be read and nothing was known before: `settle` reads it again).
+  desk agent has none), `unknown` (gh could not be read and nothing was known before: `settle` reads it again). Only a pull
+  request the bridge shipped is an agent's (`shipped_at`): one never shipped is `abandoned`, whatever its branch name finds.
 - fix: the pull request's title starts with `fix` as a conventional commit does (`fix:`, `fix(scope):`, `fix!:`).
 
 Reports count an agent on the day of its pull request's merge or closing, else of its last stop (Europe/Paris, [since, until)).
@@ -102,9 +103,22 @@ def _upsert(key: tuple[str, float], make: Callable[[dict | None], dict | None]) 
 # ---------------------------------------------------------------- writing
 
 
+def _shipped_pr(t: dict) -> dict | None:
+    """The pull request the bridge shipped for this agent (`t` is its record, or what a ledger line keeps of it).
+
+    None when it never shipped it: `shipped_at` is what ties a pull request to an agent. Without it the newest pull request of
+    the branch is anybody's: the release pull request from `dev` that an adopted session's branch finds, or an earlier life of
+    the name agent/<name>. Crediting that to the agent would count a merged pull request, its title and its fix share that are
+    not its work, and spread its cost over somebody else's.
+    """
+    if not t.get("shipped_at"):
+        return None
+    return agents.pr_status(t)
+
+
 def _read_pr(t: dict) -> object:
     try:
-        return agents.pr_status(t)
+        return _shipped_pr(t)
     except (RuntimeError, OSError) as e:
         log.warning("ledger: could not read %s's pull request (%s)", t["name"], e)
         return _FAILED
@@ -199,8 +213,9 @@ def settle(entry: dict, pr: dict | None) -> dict:
 
 
 def read_pr_of(entry: dict) -> dict | None:
-    """The pull request of a stopped agent's line, read in the repository it ran on. RuntimeError when gh fails."""
-    return agents.pr_status(
+    """The pull request of a stopped agent's line, read in the repository it ran on; None for an agent that was never shipped
+    (see `_shipped_pr`), without asking gh. RuntimeError when gh fails."""
+    return _shipped_pr(
         {
             "cwd": entry["repo"],
             "branch": entry["branch"],

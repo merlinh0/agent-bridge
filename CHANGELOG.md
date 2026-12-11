@@ -105,7 +105,8 @@
   forge prunes them. `agent-bridge doctor` reports whether forge is found; `AGENT_BRIDGE_FORGE` points at it.
 - Agent ledger: one JSON line per agent in `~/.agent-bridge/ledger.jsonl` (cost and tokens from its omp session files,
   subagents and side calls included, wall time, models, outcome `merged` / `closed` / `shipped` / `abandoned` / `desk` /
-  `unknown`, pull request number, URL, title and `fix`), written when an agent is stopped or forgotten and when its pull
+  `unknown`, pull request number, URL, title and `fix`; only a pull request the bridge shipped is an agent's: one never shipped is
+  `abandoned`, whatever its branch name finds), written when an agent is stopped or forgotten and when its pull
   request changes state, and kept up to date by the bot for stopped agents whose pull request is still open.
   `agent-bridge ledger [--since DAY] [--until DAY] [--format md|json]` prints per-agent and per-merged-PR cost and time,
   cost per merged PR, the fix share of merged PRs and the agents abandoned (Europe/Paris days, `[since, until)`).

@@ -446,6 +446,8 @@ def test_stopping_an_agent_writes_its_ledger_line_before_cleanup_deletes_its_ses
     merged = {"number": 4, "url": "https://github.com/acme/app/pull/4", "title": "fix: x", "state": "merged", "closed_at": None}
     monkeypatch.setattr(agents, "pr_status", lambda t: merged)
     agent = start(repo, name="fix")
+    agent["shipped_at"] = time.time()  # what ship_agent records: the pull request is the one it asked for
+    store.save(agent)
     spend(agent, 1.25)
 
     server.stop_agent("fix")  # its tab is closed, its record stays
@@ -456,6 +458,25 @@ def test_stopping_an_agent_writes_its_ledger_line_before_cleanup_deletes_its_ses
     assert store.all_tasks() == [] and not Path(agent["session_dir"]).exists()
     assert (stopped["name"], stopped["outcome"], stopped["fix"]) == ("fix", "merged", True)
     assert forgotten["cost_usd"] == 1.25 and forgotten["wall_seconds"] is not None
+
+
+def test_an_agent_that_was_never_shipped_is_not_credited_with_the_latest_pull_request_of_its_branch(
+    state, repo, fake_tern, monkeypatch
+):
+    release = {
+        "number": 88,
+        "url": "https://github.com/acme/app/pull/88",
+        "title": "chore: release",
+        "state": "merged",
+        "closed_at": None,
+    }
+    monkeypatch.setattr(agents, "pr_status", lambda t: release)  # gh: what the branch name finds, whoever opened it
+    start(repo, name="fix")
+
+    server.stop_agent("fix")
+
+    [line] = ledger.load()
+    assert (line["outcome"], line["pr_number"]) == ("abandoned", None)
 
 
 def test_a_cleanup_that_is_refused_writes_nothing(state, repo, fake_tern):
@@ -474,8 +495,8 @@ def test_forgetting_an_adopted_session_writes_its_ledger_line(adopted, fake_tern
     server.stop_agent(agent["name"])
 
     assert [(e["name"], e["engine"], e["outcome"]) for e in ledger.load()] == [
-        (agent["name"], "omp", "unknown")
-    ]  # no gh in tests
+        (agent["name"], "omp", "abandoned")
+    ]  # never shipped: no pull request is looked for (and there is no gh in tests)
 
 
 # ---------------------------------------------------------------- terminal input

@@ -154,10 +154,10 @@ def test_the_same_name_started_again_is_another_agent(state):
 @pytest.mark.parametrize(
     ("fields", "found", "outcome"),
     [
-        ({}, pr("merged"), "merged"),
-        ({}, pr("closed"), "closed"),
-        ({}, pr("open"), "shipped"),
-        ({}, None, "abandoned"),
+        ({"shipped_at": T0 + 30}, pr("merged"), "merged"),
+        ({"shipped_at": T0 + 30}, pr("closed"), "closed"),
+        ({"shipped_at": T0 + 30}, pr("open"), "shipped"),
+        ({"shipped_at": T0 + 30}, None, "abandoned"),
         ({"role": "desk", "repo": None, "branch": None}, None, "desk"),
     ],
 )
@@ -187,7 +187,7 @@ def test_a_pull_request_gh_cannot_read_is_unknown_and_never_overwrites_what_was_
         raise RuntimeError("gh: no network")
 
     monkeypatch.setattr(agents, "pr_status", broken)
-    t = agent_with_cost()
+    t = {**agent_with_cost(), "shipped_at": T0 + 30}
 
     assert ledger.record(t, ended=True, now=T0 + 60)["outcome"] == "unknown"
     ledger.record(t, ended=True, pr=pr("merged"), now=T0 + 120)
@@ -249,12 +249,68 @@ def test_a_forgotten_agents_open_pull_request_is_settled_when_it_merges_and_its_
 
 def test_settling_with_no_pull_request_found_settles_an_unknown_one_as_abandoned_and_keeps_a_shipped_one(state, monkeypatch):
     monkeypatch.setattr(agents, "pr_status", lambda t: (_ for _ in ()).throw(RuntimeError("down")))
-    unknown = ledger.record(agent_with_cost("a"), ended=True, now=T0 + 60)
+    unknown = ledger.record({**agent_with_cost("a"), "shipped_at": T0 + 30}, ended=True, now=T0 + 60)
     monkeypatch.setattr(agents, "pr_status", lambda t: None)
     shipped = ledger.record(agent_with_cost("b"), ended=True, pr=pr("open"), now=T0 + 60)
 
     assert ledger.settle(unknown, None)["outcome"] == "abandoned"
     assert ledger.settle(shipped, None)["outcome"] == "shipped"
+
+
+def test_an_agent_the_bridge_never_shipped_is_not_credited_with_a_pull_request_of_its_branch(state, monkeypatch):
+    # gh finds a merged pull request whose head is the agent's branch: a release pull request from `dev` (an adopted session
+    # sits on it), or an earlier life of the name agent/<name>. Nothing says it is this agent's work.
+    asked = []
+    monkeypatch.setattr(agents, "pr_status", lambda t: asked.append(t["name"]) or pr("merged", "chore: release 2.4", number=88))
+
+    unshipped = ledger.record(agent_with_cost("a"), ended=True, now=T0 + 60)
+    shipped = ledger.record({**agent_with_cost("b"), "shipped_at": T0 + 30}, ended=True, now=T0 + 60)
+
+    assert (unshipped["outcome"], unshipped["pr_number"], unshipped["pr_url"], unshipped["fix"]) == (
+        "abandoned",
+        None,
+        None,
+        False,
+    )
+    assert (shipped["outcome"], shipped["pr_number"]) == ("merged", 88)  # the one the bridge shipped is still read
+    assert asked == ["b"]  # and gh is not even asked about the other
+    totals = ledger.totals(ledger.load())
+    assert (totals["merged"], totals["abandoned"], totals["cost_per_merged_pr"]) == (
+        1,
+        1,
+        pytest.approx(3.0),
+    )  # 1.5 + 1.5 over one
+
+
+def test_a_line_whose_agent_was_never_shipped_is_read_as_having_no_pull_request(monkeypatch):
+    asked = []
+    monkeypatch.setattr(agents, "pr_status", lambda t: asked.append(t) or pr("merged"))
+    base = {"repo": "/work/app", "branch": "dev", "github_account": None}
+
+    assert ledger.read_pr_of({**base, "shipped_at": None}) is None
+    assert ledger.read_pr_of(base) is None  # a line written before shipped_at was kept
+    assert asked == []
+
+
+def test_an_unknown_line_of_an_agent_never_shipped_is_settled_as_abandoned_not_onto_the_branchs_latest_pull_request(
+    state, monkeypatch
+):
+    # The bot settles each stopped agent's unknown line with ledger.settle(entry, ledger.read_pr_of(entry)).
+    monkeypatch.setattr(agents, "pr_status", lambda t: pr("merged", "chore: release 2.4", number=88))
+    line = {
+        **agent_with_cost("a"),
+        "outcome": "unknown",
+        "ended_at": T0 + 60,
+        "shipped_at": None,
+        "cost_usd": 1.5,
+        "tokens": None,
+    }
+    store.LEDGER.write_text(json.dumps({**line, "started_at": T0, "pr_url": None, "pr_number": None, "fix": False}) + "\n")
+    [entry] = ledger.pending(ledger.load())
+
+    settled = ledger.settle(entry, ledger.read_pr_of(entry))
+
+    assert (settled["outcome"], settled["pr_number"]) == ("abandoned", None) and ledger.pending(ledger.load()) == []
 
 
 def test_the_pull_request_is_read_where_the_agent_ran(monkeypatch):
