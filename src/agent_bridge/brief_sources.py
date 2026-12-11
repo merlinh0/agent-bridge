@@ -206,8 +206,12 @@ def _failure(e: Exception) -> str:
 
 
 def _https(url: object) -> str | None:
-    """`url` when it is an https link Telegram will take as the target of a link: one run of visible characters, not too long."""
-    return url if isinstance(url, str) and re.fullmatch(r"https://[^\s\x00-\x1f\x7f<>\"]{1,490}", url) else None
+    """`url` when it is an https link Telegram will take as the target of a link: one run of visible characters, not too long.
+
+    No backslash: a browser reads it as `/`, so `https://evil.example\\.slack.com/` opens evil.example while a parser that does
+    not (urlsplit's) sees the host `evil.example\\.slack.com`. No link to GitHub, Slack or Linear holds one.
+    """
+    return url if isinstance(url, str) and re.fullmatch(r"https://[^\s\x00-\x1f\x7f<>\"\\]{1,490}", url) else None
 
 
 def _search(run: Spawn, gh: str, env: Mapping[str, str], query: str) -> Iterable[dict]:
@@ -369,6 +373,9 @@ def _answer_item(entry: object, source: str) -> Item:
         or parts.scheme != "https"
         or parts.username
         or parts.password
+        # Only plain letters, digits, dots and hyphens: what a browser's host parser reads as the host is then what urlsplit
+        # read (it drops zero-width characters, maps an ideographic full stop to a dot, and decodes %5c to a backslash).
+        or not re.fullmatch(r"[a-z0-9.-]+", host)
         or not (host == HOSTS[source] or host.endswith("." + HOSTS[source]))
     ):
         raise ValueError(f"its url is not an https link on {HOSTS[source]}")

@@ -278,6 +278,57 @@ def test_one_element_that_is_not_what_was_asked_makes_the_whole_answer_unusable(
         sources.parse_answer(json.dumps([item("slack", "C012AB3CD:1733900001.000100"), answer]), "slack")
 
 
+@pytest.mark.parametrize(
+    ("source", "ident", "url"),
+    [
+        ("slack", SLACK_ID, "https://evil.example\\.slack.com/x"),  # a browser reads \ as /: the host it opens is evil.example
+        ("slack", SLACK_ID, "https://evil.example\\@acme.slack.com/x"),
+        ("slack", SLACK_ID, "https://acme.slack.com\\evil/x"),
+        (
+            "slack",
+            SLACK_ID,
+            "https://acme.slack.com/archives/C1/p1\\..\\x",
+        ),  # no link to Slack or Linear holds a backslash at all
+        ("slack", SLACK_ID, "https://evil.example%5c.slack.com/x"),  # the same, percent-encoded in the host
+        (
+            "slack",
+            SLACK_ID,
+            "https://evil.example\u200b.slack.com/x",
+        ),  # a character that draws nothing, which a host parser drops
+        ("slack", SLACK_ID, "https://evil.example\u3002slack.com/x"),  # an ideographic full stop, which one reads as a dot
+        ("linear", "NAB-12", "https://evil.example\\.linear.app/x"),
+    ],
+)
+def test_a_link_a_browser_would_read_as_another_host_is_refused(source, ident, url):
+    with pytest.raises(sources.SourceError, match=f"its url is not an https link on {sources.HOSTS[source]}"):
+        sources.parse_answer(json.dumps([item(source, ident, url=url)]), source)
+
+
+@pytest.mark.parametrize("url", ["https://evil.example\\.slack.com/x", "https://acme.slack.com/a\\b", "https://github.com/a/b\\"])
+def test_a_link_with_a_backslash_is_not_a_link_to_put_in_a_message(url):
+    assert sources._https(url) is None
+    assert sources._https(url.replace("\\", "/")) == url.replace("\\", "/")  # the same address with a slash is one
+
+
+def test_the_links_the_real_slack_and_linear_give_are_still_accepted():
+    for source, ident, url in [
+        (
+            "slack",
+            SLACK_ID,
+            "https://welcome-to-naboo.slack.com/archives/C0CN3FS9DFT/p1796900919701579?thread_ts=1796740727.831609&cid=C0CN3FS9DFT",
+        ),
+        ("slack", SLACK_ID, "https://app.slack.com/client/T0123ABCD/C0123ABCD"),
+        ("slack", SLACK_ID, "https://slack.com/app_redirect?channel=C0123ABCD"),
+        (
+            "linear",
+            "EVENT-636",
+            "https://linear.app/naboo-team/issue/EVENT-636/one-event-app-data-contract-for-the-app-and-the-pwa",
+        ),
+    ]:
+        (only,) = sources.parse_answer(json.dumps([item(source, ident, url=url)]), source)
+        assert only.url == url
+
+
 def test_an_answer_in_a_code_fence_is_read_and_the_text_in_it_is_cleaned():
     text = (
         "```json\n"
