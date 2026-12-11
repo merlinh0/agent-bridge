@@ -216,6 +216,57 @@ def test_an_empty_answer_counts_only_when_a_call_of_that_server_worked(rig):
     assert rig.lines() == ["Brief Mon 14 Dec: nothing waits on you and nothing changed."]
 
 
+def test_a_search_that_errored_makes_an_empty_answer_a_partial_read_never_nothing(rig):
+    write_prefs({"slack": True, "linear": True})
+    known = {"D012AB3CD:1733900000.123456": {"status": "dm", "first": "2026-12-10", "date": "2026-12-10"}}
+    brief.State({"slack": "2026-12-10T10:00:00Z"}, {"slack": known}, {}).save(brief.state_path())
+    rig.world.omp_answers["slack"] = (0, "[]", 0.02, True)  # one call worked ...
+    rig.world.omp_errors["slack"] = [("search_public_and_private", "ratelimited")]  # ... and the search itself errored
+    rig.world.omp_answers["linear"] = (0, "[]", 0.01, True)
+
+    rig.run()
+
+    assert rig.lines() == [
+        "Brief Fri 11 Dec: nothing new from Linear.",  # never said of Slack
+        "Slack partly unavailable this run: 1 of 2 slack tool calls failed (search_public_and_private: ratelimited)",
+    ]
+    state = rig.state()
+    assert state.ledger["slack"] == known and state.bookmarks["slack"] == "2026-12-10T10:00:00Z"  # nothing reported is dropped
+    assert state.runs[DAY]["unavailable"] == [] and state.runs[DAY]["partial"] == ["slack"]
+
+
+def test_a_partial_read_shows_what_it_found_and_prunes_nothing_it_did_not_find(rig):
+    write_prefs({"slack": True})
+    old = {"D012AB3CD:1733900000.123456": {"status": "dm", "first": "2026-12-10", "date": "2026-12-10"}}
+    brief.State({"slack": "2026-12-10T10:00:00Z"}, {"slack": old}, {}).save(brief.state_path())
+    found = item("slack", "C0CMWAL1RV3:1797000379.927849", "Florent: off Monday", "mention", at="2026-12-11T06:00:00Z")
+    rig.world.omp_answers["slack"] = (0, json.dumps([found]), 0.02, True)
+    rig.world.omp_errors["slack"] = [("read_channel", "channel_not_found")]
+
+    rig.run()
+
+    assert rig.lines() == [
+        "Brief Fri 11 Dec: 1 waiting on you",
+        "💬 Florent: off Monday — mention",
+        "Slack partly unavailable this run: 1 of 2 slack tool calls failed (read_channel: channel_not_found)",
+    ]
+    state = rig.state()
+    assert set(state.ledger["slack"]) == {
+        "D012AB3CD:1733900000.123456",
+        "C0CMWAL1RV3:1797000379.927849",
+    }  # the old one is not "closed"
+    assert state.bookmarks["slack"] == "2026-12-10T10:00:00Z"  # and the bookmark does not move past what was not read
+
+
+def test_a_dry_run_says_which_sources_were_only_partly_read(rig):
+    write_prefs({"slack": True, "linear": True})
+    rig.world.omp_errors["slack"] = [("read_channel", "channel_not_found")]
+
+    rig.run(dry_run=True)
+
+    assert "read: slack 0 item(s) [partly unavailable], linear 0 item(s)" in rig.out
+
+
 def test_the_brief_is_cut_to_max_lines_and_every_source_keeps_a_place(rig):
     write_prefs({"github": True, "linear": True}, max_lines=8)
     github(rig, asked=[pr(n, author="claire", asked=["merlin-naboo"], updated=f"2026-12-11T0{n}:00:00Z") for n in range(1, 8)])

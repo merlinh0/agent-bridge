@@ -198,12 +198,21 @@ def test_status_tells_whether_the_brief_will_come_and_what_the_last_run_did(mac)
         {},
         {
             "2026-12-10": {"status": "sent", "message_id": 9},
-            "2026-12-11": {"status": "sent", "message_id": 12, "lines": 11, "cost": 0.0731, "unavailable": ["slack"]},
+            "2026-12-11": {
+                "status": "sent",
+                "message_id": 12,
+                "lines": 11,
+                "cost": 0.0731,
+                "unavailable": ["slack"],
+                "partial": ["linear"],
+            },
         },
     ).save(brief.state_path())
     mac.lines.clear()
     assert scheduler.status() == 0
-    assert "  last run 2026-12-11: sent (message 12, 11 lines, $0.0731, slack unavailable)" in mac.lines
+    assert (
+        "  last run 2026-12-11: sent (message 12, 11 lines, $0.0731, slack unavailable, linear partly unavailable)" in mac.lines
+    )
     assert "  bookmark github: 2026-12-11T07:00:00Z" in mac.lines and "  bookmark slack: 2026-12-10T09:00:00Z" in mac.lines
 
 

@@ -187,7 +187,7 @@ def test_the_omp_run_has_no_built_in_tool_one_server_and_a_gate_that_cannot_ask(
     world = World()
     world.omp_answers["slack"] = (0, json.dumps([item("slack", SLACK_ID, "Hello", "dm")]), 0.07, True)
 
-    items, cost = read_omp(world)
+    done = read_omp(world)
 
     (call,) = world.omp_calls
     argv = call["argv"]
@@ -207,7 +207,8 @@ def test_the_omp_run_has_no_built_in_tool_one_server_and_a_gate_that_cannot_ask(
     )  # nobody to ask, no request file
     assert "autoqa: false" in call["overlay"]
     assert call["cwd_existed"] and not Path(call["cwd"]).exists()  # its own directory, and what Slack said is not kept
-    assert [i.id for i in items] == [SLACK_ID] and cost == 0.07
+    assert [i.id for i in done.items] == [SLACK_ID] and done.cost == 0.07
+    assert done.failure is None and done.partial is False  # every call worked: nothing to say
 
 
 def test_the_model_flags_are_left_out_when_the_preferences_name_no_model(state):
@@ -237,6 +238,63 @@ def test_an_omp_run_that_failed_or_cannot_be_trusted_is_a_failure_with_its_reaso
         read_omp(world)
 
     assert caught.value.cost == 0.04  # what it spent is counted whether or not it worked
+
+
+def test_a_run_where_a_call_failed_is_a_partial_read_that_keeps_what_it_found(state):
+    world = World()
+    world.omp_answers["slack"] = (0, json.dumps([item("slack", SLACK_ID, "Hello", "dm")]), 0.07, True)
+    world.omp_errors["slack"] = [("search_public", "ratelimited")]
+
+    done = read_omp(world)
+
+    assert [i.id for i in done.items] == [SLACK_ID] and done.cost == 0.07  # what it found is real
+    assert done.partial is True and done.failure == "1 of 2 slack tool calls failed (search_public: ratelimited)"
+
+
+def test_an_empty_answer_after_a_failed_call_is_a_partial_read_and_not_nothing(state):
+    world = World()
+    world.omp_errors["slack"] = [("search_public_and_private", "ratelimited"), ("search_public_and_private", "ratelimited")]
+
+    done = read_omp(world)
+
+    assert done.items == [] and done.partial is True
+    assert done.failure == "2 of 3 slack tool calls failed (the first: search_public_and_private: ratelimited)"
+
+
+def test_a_call_the_read_only_gate_refused_counts_as_failed_and_says_which(state):
+    # An attempted write in an unattended run is worth being told about: it is the sign of a message that gave the model orders.
+    refusal = "mcp__slack_send_message could send or change something, and this run only reads. Nothing was done."
+    world = World()
+    world.omp_errors["slack"] = [("send_message", refusal)]
+
+    done = read_omp(world)
+
+    assert done.partial is True and done.failure.startswith(
+        "1 of 2 slack tool calls failed (send_message: mcp__slack_send_message could send"
+    )
+
+
+def test_when_every_call_failed_nothing_was_read_and_the_first_error_is_named(state):
+    world = World()
+    world.omp_answers["slack"] = (0, "[]", 0.03, False)
+    world.omp_errors["slack"] = [("search_public", "invalid_auth")]
+
+    with pytest.raises(sources.SourceError, match=r"^every slack tool call failed \(search_public: invalid_auth\)$") as caught:
+        read_omp(world)
+
+    assert caught.value.cost == 0.03
+
+
+def test_an_answer_that_cannot_be_used_says_which_calls_failed_when_some_did(state):
+    world = World()
+    world.omp_answers["slack"] = (0, "I could not search Slack.", 0.05, True)  # the model gave up, in prose
+    world.omp_errors["slack"] = [("search_public", "ratelimited")]
+
+    with pytest.raises(
+        sources.SourceError,
+        match=r"^the answer is not a JSON array; 1 of 2 slack tool calls failed \(search_public: ratelimited\)$",
+    ):
+        read_omp(world)
 
 
 def test_an_omp_that_is_not_there_or_has_no_budget_is_never_started(state):
@@ -343,22 +401,47 @@ def test_an_answer_in_a_code_fence_is_read_and_the_text_in_it_is_cleaned():
     assert sources.parse_answer("[]", "linear") == []
 
 
-def test_the_proof_that_a_server_was_read_is_a_call_of_its_tools_that_did_not_fail(tmp_path):
+def test_the_calls_of_a_server_are_counted_by_how_they_ended(tmp_path):
     (tmp_path / "sub").mkdir()
+
+    def result(tool: str, error: object, said: str | None = None) -> dict:
+        message = {"role": "toolResult", "toolName": tool, "isError": error}
+        if said is not None:
+            message["content"] = [{"type": "text", "text": said}]
+        return {"type": "message", "message": message}
+
     lines = [
-        {"type": "message", "message": {"role": "toolResult", "toolName": "mcp__slack_search_public", "isError": True}},  # failed
-        {
-            "type": "message",
-            "message": {"role": "toolResult", "toolName": "mcp__linear_whoami", "isError": False},
-        },  # another server
+        result("mcp__slack_search_public", True, "ratelimited"),  # failed: the search the brief is about
+        result("mcp__slack_read_channel", False),  # worked
+        result("mcp__linear_whoami", False),  # another server's
         {"type": "message", "message": {"role": "assistant", "content": "mcp__slack_search_public"}},  # a claim is not a call
-        {"type": "message", "message": {"role": "toolResult", "toolName": "mcp__my_server_read", "isError": False}},
+        result("mcp__my_server_read", False),
+        result("mcp__slack_read_thread", None),  # not said either way: neither worked nor failed
+        result(
+            "mcp__slack_read_file",
+            True,
+            "Validation failed for tool:\n  - fields/6: bad\u202e value\n\nReceived arguments:\n" + "x" * 300,
+        ),
     ]
     (tmp_path / "sub" / "s.jsonl").write_text("".join(json.dumps(e) + "\nnot json\n" for e in lines), encoding="utf-8")
 
-    assert sources.mcp_calls_that_worked(tmp_path, "slack") == 0
-    assert sources.mcp_calls_that_worked(tmp_path, "linear") == 1
-    assert sources.mcp_calls_that_worked(tmp_path, "My-Server") == 1  # omp spells a server's tools in lower case with underscores
+    slack = sources.mcp_calls(tmp_path, "slack")
+
+    assert slack.worked == 1 and [tool for tool, _ in slack.failed] == [
+        "search_public",
+        "read_file",
+    ]  # without the server's prefix
+    assert slack.failed[0][1] == "ratelimited"
+    reason = slack.failed[1][1]
+    assert (
+        "\n" not in reason
+        and "⟨U+202E⟩" in reason
+        and reason.startswith("Validation failed for tool: - fields/6:")
+        and len(reason) <= 90
+    )
+    assert (sources.mcp_calls(tmp_path, "linear").worked, sources.mcp_calls(tmp_path, "linear").failed) == (1, [])
+    assert sources.mcp_calls(tmp_path, "My-Server").worked == 1  # omp spells a server's tools in lower case with underscores
+    assert sources.mcp_calls(tmp_path, "hubspot") == sources.Calls()
 
 
 def test_spawn_returns_what_a_command_did_and_never_raises_for_one_that_did_not_run():

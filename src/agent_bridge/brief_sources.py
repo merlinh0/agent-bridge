@@ -33,6 +33,7 @@ OMP_SECONDS = 300  # omp's --max-time for one source: the longest read took 49 s
 OMP_GRACE_SECONDS = 30  # how much longer than --max-time the process may live before it is killed: unmeasured
 MAX_ITEMS = 100  # items one Slack or Linear read may return: the most seen was 33. More is a runaway, not a brief
 TITLE_MAX = 100  # characters of a title on a line of the brief: unmeasured, a phone line
+REASON_MAX = 90  # characters of what a failed call said, in the line that names it: unmeasured, a phone line
 STATUS_MAX = 60  # characters of a status before it is cut: unmeasured
 SOURCES = ("github", "slack", "linear", "agents")
 
@@ -85,6 +86,7 @@ class Read:
     items: list[Item] = field(default_factory=list)
     failure: str | None = None  # why the source could not be read, in whole or in part: nothing is concluded from what is missing
     cost: float = 0.0  # USD an omp run spent
+    partial: bool = False  # `items` is what was found, `failure` says what went wrong on the way: what is missing proves nothing
 
 
 class SourceError(RuntimeError):
@@ -384,33 +386,76 @@ def _answer_item(entry: object, source: str) -> Item:
     return Item(source, ident, clean(title, TITLE_MAX), clean(status, STATUS_MAX), waiting, at, url)
 
 
-def mcp_calls_that_worked(sessions: Path, server: str) -> int:
-    """How many calls of `server`'s tools ended without an error in the omp transcripts under `sessions`: the proof that the
-    server was there to be read, which an empty answer cannot give (an omp that could not connect to it still answers)."""
+@dataclass
+class Calls:
+    """How the calls of one MCP server ended in an omp run."""
+
+    worked: int = 0
+    failed: list[tuple[str, str]] = field(default_factory=list)  # (the tool, what it said) of each call that errored, in order
+
+    def summary(self, server: str) -> str:
+        """What failed, as one phrase: `1 of 8 linear tool calls failed (list_issues: …)`, or `every …` when none worked.
+        With several failures the first is named. Needs at least one."""
+        tool, said = self.failed[0]
+        which = "the first: " if len(self.failed) > 1 else ""
+        count = (
+            f"{len(self.failed)} of {self.worked + len(self.failed)} {server} tool calls"
+            if self.worked
+            else f"every {server} tool call"
+        )
+        return f"{count} failed ({which}{tool}{': ' + said if said else ''})"
+
+
+def _said(content: object) -> str:
+    """The text of a tool result: a string, or the text parts of a list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
+
+
+def mcp_calls(sessions: Path, server: str) -> Calls:
+    """How the calls of `server`'s tools ended in the omp transcripts under `sessions`.
+
+    A call that worked is the proof that the server was there to be read, which an empty answer cannot give (an omp that could
+    not connect to it still answers). A call that errored is the proof that the answer may be missing what it looked for: a
+    search that was rate limited leaves an empty list that is not "nothing". The gate's own refusals error too, and count: a
+    write attempted in an unattended run is worth being told about.
+    """
     prefix = "mcp__" + re.sub(r"_+", "_", re.sub(r"[^a-z0-9_]", "_", server.lower())).strip("_") + "_"
-    worked = 0
-    for path in sessions.rglob("*.jsonl"):
+    calls = Calls()
+    for path in sorted(sessions.rglob("*.jsonl")):
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 message = json.loads(line).get("message")
             except (ValueError, AttributeError):
                 continue
-            if isinstance(message, dict) and message.get("role") == "toolResult" and message.get("isError") is False:
-                worked += str(message.get("toolName", "")).startswith(prefix)
-    return worked
+            if not (isinstance(message, dict) and message.get("role") == "toolResult"):
+                continue
+            name = str(message.get("toolName", ""))
+            if not name.startswith(prefix):
+                continue
+            if message.get("isError") is False:
+                calls.worked += 1
+            elif message.get("isError") is True:
+                calls.failed.append((name[len(prefix) :], clean(_said(message.get("content")), REASON_MAX)))
+    return calls
 
 
 def read_omp(
     run: Spawn, omp: str | None, env: Mapping[str, str], *, source: str, server: str, prompt: str, model: str | None,
     thinking: str | None, budget: float,
-) -> tuple[list[Item], float]:  # fmt: skip
-    """Slack or Linear, read by one omp run in print mode that can only read. (The items, USD spent); SourceError when the run
-    fails, whatever it was told about the items.
+) -> Read:  # fmt: skip
+    """Slack or Linear, read by one omp run in print mode that can only read: the items, what it spent, and `partial` when a
+    call of the server's tools errored on the way (the answer may be missing what that call looked for). SourceError when the
+    run fails, whatever it was told about the items.
 
     What keeps the run from writing, in layers: no built-in tool (`--tools ""`), only `server`'s MCP tools (`--only-mcp`), no
     approval prompt to answer (nobody is there), and confirm_gate.ts in read-only mode, loaded with `--trusted-extension` so
     that a gate that fails to load stops omp before the model is called, where `-e` would go on without it: it refuses every
-    call that is not an MCP read, with no request file. An empty answer counts only when a call of the server's tools worked.
+    call that is not an MCP read, with no request file. An answer counts only when a call of the server's tools worked, and
+    one that came with a failed call is a partial read, never a complete one.
     """
     if not omp:
         raise SourceError("omp not found: install it, or set AGENT_BRIDGE_OMP")
@@ -443,13 +488,18 @@ def read_omp(
             raise SourceError(f"stopped at its spending cap (${budget:.2f})", cost)
         if done.code != 0:
             raise SourceError(f"omp failed: {_why(done)}", cost)
+        calls = mcp_calls(sessions, server)
         try:
             items = parse_answer(done.out, source)
-        except SourceError as e:
-            raise SourceError(str(e), cost) from None
-        if not mcp_calls_that_worked(sessions, server):
+        except SourceError as e:  # a search that errored leaves the model with nothing to answer: say why, not only that
+            raise SourceError(f"{e}; {calls.summary(server)}" if calls.failed else str(e), cost) from None
+        if not calls.worked:
+            if calls.failed:
+                raise SourceError(calls.summary(server), cost)
             raise SourceError(f"no {server} tool call worked (is its login still valid in omp?)", cost)
-    return items, cost
+        if calls.failed:
+            return Read(items, calls.summary(server), cost, partial=True)
+    return Read(items, None, cost)
 
 
 # --- the user's agents -----------------------------------------------------------------------------------------------

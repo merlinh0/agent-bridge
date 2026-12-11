@@ -223,9 +223,9 @@ def _run_text(record: dict) -> str:
     status = record["status"]
     if status == "sent":
         unavailable = f", {', '.join(record['unavailable'])} unavailable" if record.get("unavailable") else ""
-        return (
-            f"sent (message {record['message_id']}, {record.get('lines', '?')} lines, ${record.get('cost', 0):.4f}{unavailable})"
-        )
+        partial = f", {', '.join(record['partial'])} partly unavailable" if record.get("partial") else ""
+        cost = f"${record.get('cost', 0):.4f}"
+        return f"sent (message {record['message_id']}, {record.get('lines', '?')} lines, {cost}{unavailable}{partial})"
     if status == "noted":
         return f"a note instead of a second brief (message {record['message_id']}): the first run's send was never confirmed"
     if status == "sending":

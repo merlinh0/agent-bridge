@@ -344,7 +344,11 @@ def _fair(lines: list[Line], fit: int) -> list[Line]:
 def render(lines: list[Line], reads: Mapping[str, Read], today: date, max_lines: int) -> Message:
     """One message of at most `max_lines` lines and one Telegram message long: the header, as many lines as fit, a count line for
     the rest, and one line for each source that could not be read, which always has its place."""
-    failed = [f"{NAMES[s]} unavailable this run: {clean(r.failure, 160)}" for s, r in reads.items() if r.failure]
+    failed = [
+        f"{NAMES[s]} {'partly unavailable' if r.partial else 'unavailable'} this run: {clean(r.failure, 160)}"
+        for s, r in reads.items()
+        if r.failure
+    ]
     waiting = sum(line.item.waiting for line in lines)
     head = f"Brief {WEEKDAYS[today.weekday()]} {today.day} {MONTHS[today.month - 1]}"
     if waiting:
@@ -524,11 +528,10 @@ def _read_sources(ctx: Context, prefs: Prefs, state: State, today: date, now: da
                 else sources.linear_prompt(today, prefs.zone.key)
             )
             try:
-                items, cost = sources.read_omp(
+                reads[source] = sources.read_omp(
                     ctx.spawn, ctx.omp, ctx.env, source=source, server=settings["mcp_server"], prompt=prompt,
                     model=model[0], thinking=model[1], budget=prefs.max_cost - spent,
                 )  # fmt: skip
-                reads[source] = Read(items, None, cost)
             except SourceError as e:
                 reads[source] = Read([], str(e), e.cost)
             spent += reads[source].cost
@@ -556,8 +559,9 @@ def _preview(ctx: Context, prefs: Prefs, reads: Mapping[str, Read], message: Mes
     ctx.out("dry run: nothing was sent, and no state was written or changed")
     if record.get("status") in ("sent", "noted"):
         ctx.out(f"(today's brief was already sent, message {record['message_id']}: a real run would do nothing)")
+    marks = {True: " [partly unavailable]", False: " [unavailable]"}
     ctx.out(
-        "read: " + ", ".join(f"{s} {len(r.items)} item(s)" + (" [unavailable]" if r.failure else "") for s, r in reads.items())
+        "read: " + ", ".join(f"{s} {len(r.items)} item(s)" + (marks[r.partial] if r.failure else "") for s, r in reads.items())
     )
     ctx.out(f"lines: {message.text.count(chr(10)) + 1} of {prefs.max_lines}; model cost: ${spent:.4f} of ${prefs.max_cost:.2f}")
 
@@ -618,7 +622,8 @@ def _send(
     state.runs[day] = {
         "status": "sent", "message_id": message_id, "started": state.runs[day]["started"],
         "sent": ctx.now().isoformat(timespec="seconds"), "lines": message.text.count("\n") + 1, "cost": round(spent, 4),
-        "unavailable": [s for s, r in reads.items() if r.failure],
+        "unavailable": [s for s, r in reads.items() if r.failure and not r.partial],
+        "partial": [s for s, r in reads.items() if r.partial],
     }  # fmt: skip
     state.save(state_path())
     ctx.out(f"Brief {day}: sent (message {message_id}), {message.text.count(chr(10)) + 1} lines, ${spent:.4f}.")

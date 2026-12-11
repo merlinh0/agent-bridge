@@ -93,6 +93,7 @@ class World:
         self.gh_failures: dict[str, str] = {}  # account → what gh says instead of answering
         self.nodes_failure: str | None = None
         self.omp_answers: dict[str, tuple[int, str, float, bool]] = {}  # MCP server → (exit code, stdout, USD, a call worked)
+        self.omp_errors: dict[str, list[tuple[str, str]]] = {}  # MCP server → (tool, what it said) of each call that errored
 
     def token(self, gh: str, account: str) -> str:
         if account in self.gh_failures and self.gh_failures[account].startswith("no login"):
@@ -152,6 +153,14 @@ class World:
         if worked:
             name = f"mcp__{server}_search"
             entries.append({"type": "message", "id": "t1", "message": {"role": "toolResult", "toolName": name, "isError": False}})
+        for n, (tool, said) in enumerate(self.omp_errors.get(server, ()), 1):
+            message = {
+                "role": "toolResult",
+                "toolName": f"mcp__{server}_{tool}",
+                "isError": True,
+                "content": [{"type": "text", "text": said}],
+            }
+            entries.append({"type": "message", "id": f"e{n}", "message": message})
         (sessions / "session.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
         return sources.Done(code, out, "" if code == 0 else "error: it went wrong")
 
