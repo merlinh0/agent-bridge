@@ -1316,12 +1316,13 @@ class Bridge:
         if done is not None:  # applied already: a second tap, or the edit after the first one did not reach the phone
             return _inbox_status(earlier or action, rid, None, "", done, ""), False
         item = inbox.read_item(directory, rid)
-        if action not in item.actions:
-            return f"⚠ This item does not offer {action}: nothing was done.", False
         if self.settings.inbox.get(rid) != item.digest:
-            # What the user read is not what is there: they decide again, on the new version.
+            # What the user read is not what is there (its actions included: this comes first): they decide again, on the
+            # new version.
             self._post_item(item)
             return "⚠ This item changed after it was posted: nothing was done. The new version follows.", False
+        if action not in item.actions:  # the item is what was shown: this button is one that was never drawn
+            return f"⚠ This item does not offer {action}: nothing was done.", False
         if earlier not in (None, action):
             return f"⚠ Already answered {earlier} and not applied yet: tap {earlier.capitalize()} to finish it.", True
         if earlier is None:

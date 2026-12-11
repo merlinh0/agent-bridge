@@ -3220,6 +3220,29 @@ def test_an_item_that_changed_after_it_was_posted_is_not_applied_and_is_shown_ag
     assert agents.applied == [rid] and api.messages[fresh].endswith("✅ added to checklist.yml in the profile")
 
 
+@pytest.mark.parametrize(
+    ("rewrite", "offered"),
+    [({"actions": ["approve"]}, ["approve:{rid}"]), ({"kind": "report", "actions": []}, None)],
+    ids=["no longer offers reject", "is a report now"],
+)
+def test_an_item_rewritten_without_the_action_that_was_tapped_is_shown_again_and_not_refused(
+    api, agents, settings, rewrite, offered
+):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    path = agents.inbox / f"{rid}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **rewrite}))  # what was shown is not what is there
+
+    tap(b, api, f"reject:{rid}")
+
+    expected = f"{text}\n\n⚠ This item changed after it was posted: nothing was done. The new version follows."
+    assert api.messages[posted] == expected and posted not in api.markups
+    assert api.last_message() != posted  # the new version, to decide on
+    assert ("reply_markup" in sent_items(api)[-1]) == (offered is not None)
+    assert offered is None or api.last_buttons() == [button.format(rid=rid) for button in offered]
+    assert not (agents.inbox / f"{rid}.answer").exists() and agents.applied == []
+
+
 def test_an_item_forge_removed_or_never_offered_an_action_for_is_refused_with_nothing_written(api, agents, settings):
     b = forge_bridge(api, agents, settings)
     gone, gone_msg, gone_text = posted_item(b, api, agents)
