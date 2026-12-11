@@ -46,7 +46,7 @@ def bot(state, monkeypatch):
 
 
 def run_bot() -> None:
-    cli.cmd_telegram(argparse.Namespace(unpair=False))
+    cli.cmd_telegram(argparse.Namespace(action=None, unpair=False))
 
 
 def pair() -> None:

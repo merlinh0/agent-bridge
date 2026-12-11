@@ -185,6 +185,21 @@ Drive your agents from your phone. A Telegram bot sits in front of an **orchestr
 
    Pairing needs a terminal, because the code is printed there: started with none attached (a launchd job, `nohup`), a bot that is not paired refuses to start and says why, instead of running for ten minutes and then ignoring everyone. When its output goes to a file or a pipe rather than a terminal, every line starts with the time (ISO 8601 with the UTC offset), and the bot logs when it starts (`Starting the bot (pid …)`) and what stopped it (`Stopped by SIGTERM.`).
 
+   **Keep it running with launchd.** A launchd job starts the bot at login and again after a crash, so no Tern tab has to stay open:
+
+   ```sh
+   agent-bridge telegram install   # writes ~/Library/LaunchAgents/com.merlinh0.agent-bridge.telegram.plist, loads it, waits for "connected"
+   agent-bridge telegram status    # loaded? running (pid)? last exit? who holds the lock? how big is the log?
+   agent-bridge telegram remove    # stops the bot with SIGTERM (it ends through its `finally` blocks), deletes that plist and no other file
+   ```
+
+   - **What runs.** `/usr/bin/caffeinate -s agent-bridge telegram`. `caffeinate` execs the bot, so launchd's SIGTERM reaches it and its exit code is the job's; `-s` keeps the Mac awake **on AC power only**: on battery the Mac sleeps as usual, and the bot with it. launchd starts the bot again 30 s later (`ThrottleInterval`: a choice, unmeasured; that launchd keeps to it was measured) when it exits with a failure (a crash, `kill`, an error at start), never after a clean stop. `ExitTimeOut` is 15 s: launchd's default, 5 s on this macOS, would kill a bot still stopping forge (it waits up to 6 s, by its own limits).
+   - **`install` checks first.** It refuses unless the bot is paired (pair once in a terminal), its token is in the Keychain, and no bot runs outside launchd: stop the one in your Tern tab first (the lock sees it, and a bot started by a version from before the lock existed too). Then it waits for the bot to log `Telegram bot @…`, or to stop, and shows the end of the log in that case. Run it again after changing the `PATH` or a variable below: it rewrites the plist and restarts the bot; with nothing to change it says so.
+   - **What the job has.** The `PATH` and `HOME` of the shell that ran `install`, and, when set there, `AGENT_BRIDGE_HOME`, `_TERN`, `_TERN_SESSION`, `_OMP`, `_OMP_SESSIONS`, `_CLAUDE`, `_GH`, `_OVNFS`, `_FORGE`, `_ISOLATION`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`, `GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`; never a token (the bot reads its own from the Keychain, which works from a job). Not `TERN_WINDOW_KEY`: outside a Tern pane the bridge picks an open window itself (see Troubleshooting).
+   - **The log** is `~/.agent-bridge/telegram.log`, every line stamped with the time, appended for ever and rotated by nothing; `status` shows its size. Empty it in place with `: > ~/.agent-bridge/telegram.log`: launchd appends, so the bot goes on writing at the start of the file (checked).
+   - **Tern and login.** The bot lists agents through Tern: with Tern closed when it starts, it stops with Tern's error in the log and launchd tries again every 30 s. A launchd agent starts when you log in: after a restart the bot is back once you are logged in. Not verified: a repository under Desktop or Documents (macOS may refuse a program that no app launched), the lid closed, and whether the `Background` priority slows replies when the Mac is busy.
+   - **Stopping it.** `remove`: a bot you `kill` is started again. `--unpair` needs the bot stopped too, so `remove` first.
+
 What you can do:
 
 - **Write anything.** In the main chat the text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies there. A 👀 reaction on your message means it was delivered. The first message starts the orchestrator. Replies over 500 characters are cut: tap **More** for the rest.

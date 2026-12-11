@@ -278,14 +278,25 @@ def _why_stopped(code: object) -> str:
 
 
 def cmd_telegram(args: argparse.Namespace) -> None:
-    """Run the Telegram bot in the foreground: messages go to the orchestrator, agents report back."""
-    from . import botlock, remote, telegram
+    """Run the Telegram bot in the foreground (messages go to the orchestrator, agents report back), or manage the launchd job that
+    runs it without a terminal (`install`, `remove`, `status`)."""
+    from . import bot_schedule, botlock, remote, telegram
 
+    if args.action:
+        if args.unpair:
+            raise ValueError("--unpair belongs to `agent-bridge telegram`, not to its job")
+        scheduler = bot_schedule.live(server_command()[:-1])  # this installation's launcher, without `serve`
+        if code := getattr(scheduler, args.action)():
+            sys.exit(code)
+        return
     settings = store.STATE / "telegram.json"
     if args.unpair:
         if (running := botlock.holder()) is not None:
             # The running bot keeps the paired account in memory and would write it back.
-            raise RuntimeError(f"the bot is running ({running}); stop it with Ctrl-C in its tab, then unpair")
+            raise RuntimeError(
+                f"the bot is running ({running}); stop it with Ctrl-C in its tab, or with `agent-bridge telegram remove` when "
+                "launchd runs it, then unpair"
+            )
         settings.unlink(missing_ok=True)
         print("Unpaired. The next `agent-bridge telegram` prints a new pairing code.")
         return
@@ -414,7 +425,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("notify", help="desktop notification when an omp session finishes its turn")
     p.add_argument("state", choices=["on", "off"])
-    p = sub.add_parser("telegram", help="drive your agents from Telegram (runs in the foreground)")
+    p = sub.add_parser("telegram", help="drive your agents from Telegram: run the bot, or keep it running with launchd")
+    p.add_argument(
+        "action",
+        nargs="?",
+        choices=["install", "remove", "status"],
+        help="install, remove, status: the launchd job that runs the bot at login; without one, the bot runs in the foreground",
+    )
     p.add_argument("--unpair", action="store_true", help="forget the paired Telegram account")
     p = sub.add_parser("brief", help="the daily brief on Telegram: run it, or schedule it with launchd")
     p.add_argument(

@@ -173,6 +173,21 @@ Pilote tes agents depuis ton téléphone. Un bot Telegram sert d'entrée à un *
 
    L'appairage demande un terminal, puisque le code s'y affiche : lancé sans terminal (une tâche launchd, `nohup`), un bot qui n'est pas appairé refuse de démarrer et dit pourquoi, au lieu de tourner dix minutes puis d'ignorer tout le monde. Quand sa sortie va dans un fichier ou un tube plutôt que dans un terminal, chaque ligne commence par l'heure (ISO 8601 avec le décalage UTC), et le bot note quand il démarre (`Starting the bot (pid …)`) et ce qui l'a arrêté (`Stopped by SIGTERM.`).
 
+   **Le laisser tourner avec launchd.** Une tâche launchd démarre le bot à l'ouverture de session et le relance après un plantage : plus besoin de garder un onglet Tern ouvert.
+
+   ```sh
+   agent-bridge telegram install   # écrit ~/Library/LaunchAgents/com.merlinh0.agent-bridge.telegram.plist, le charge, attend « connected »
+   agent-bridge telegram status    # chargé ? en marche (pid) ? dernière sortie ? qui tient le verrou ? taille du journal ?
+   agent-bridge telegram remove    # arrête le bot par SIGTERM (il se termine par ses `finally`), supprime ce plist et aucun autre fichier
+   ```
+
+   - **Ce qui tourne.** `/usr/bin/caffeinate -s agent-bridge telegram`. `caffeinate` exécute le bot à sa place (exec) : le SIGTERM de launchd l'atteint et son code de sortie est celui de la tâche ; `-s` garde le Mac éveillé **uniquement sur secteur** : sur batterie le Mac se met en veille comme d'habitude, et le bot avec lui. launchd relance le bot 30 s plus tard (`ThrottleInterval` : un choix, non mesuré ; que launchd le respecte, oui) quand il sort en échec (plantage, `kill`, erreur au démarrage), jamais après un arrêt propre. `ExitTimeOut` vaut 15 s : le défaut de launchd, 5 s ici, tuerait un bot qui arrête encore forge (il attend jusqu'à 6 s, d'après ses propres limites).
+   - **`install` vérifie d'abord.** Il refuse tant que le bot n'est pas appairé (appaire-le une fois dans un terminal), que son token n'est pas dans le Trousseau, ou qu'un bot tourne hors de launchd : arrête d'abord celui de ton onglet Tern (le verrou le voit, y compris un bot lancé par une version d'avant le verrou). Il attend ensuite que le bot écrive `Telegram bot @…`, ou qu'il s'arrête, et montre alors la fin du journal. Relance-le après un changement de `PATH` ou d'une variable ci-dessous : il réécrit le plist et redémarre le bot ; s'il n'y a rien à changer, il le dit.
+   - **Ce que la tâche reçoit.** Le `PATH` et le `HOME` du shell qui a lancé `install` et, s'ils y sont définis, `AGENT_BRIDGE_HOME`, `_TERN`, `_TERN_SESSION`, `_OMP`, `_OMP_SESSIONS`, `_CLAUDE`, `_GH`, `_OVNFS`, `_FORGE`, `_ISOLATION`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`, `GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` et `XDG_STATE_HOME` ; jamais un token (le bot lit le sien dans le Trousseau, ce qui marche depuis une tâche). Pas `TERN_WINDOW_KEY` : hors d'un volet Tern, le bridge choisit lui-même une fenêtre ouverte (voir Dépannage).
+   - **Le journal** est `~/.agent-bridge/telegram.log`, chaque ligne datée, complété sans fin et roté par personne ; `status` en donne la taille. Vide-le sur place avec `: > ~/.agent-bridge/telegram.log` : launchd écrit en ajout, donc le bot continue d'écrire au début du fichier (vérifié).
+   - **Tern et la session.** Le bot liste les agents par Tern : Tern fermé au démarrage, il s'arrête avec l'erreur de Tern dans le journal et launchd réessaie toutes les 30 s. Une tâche launchd démarre à l'ouverture de session : après un redémarrage, le bot revient dès que tu es connecté. Non vérifié : un dépôt sous Bureau ou Documents (macOS peut refuser un programme qu'aucune app n'a lancé), le capot fermé, et si la priorité `Background` ralentit les réponses quand le Mac est occupé.
+   - **L'arrêter.** `remove` : un bot que tu `kill` est relancé. `--unpair` demande aussi le bot arrêté, donc `remove` d'abord.
+
 Ce que tu peux faire :
 
 - **Écrire n'importe quoi.** Dans la conversation principale, le texte part à l'orchestrateur. Il propose un plan, lance les agents quand tu dis go, et te répond là. Une réaction 👀 sur ton message signifie qu'il a été transmis. Ton premier message démarre l'orchestrateur. Une réponse de plus de 500 caractères est coupée : appuie sur **More** pour la suite.

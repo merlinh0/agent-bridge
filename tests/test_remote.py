@@ -3616,7 +3616,7 @@ def test_a_termination_signal_ends_the_bot_through_its_finally_blocks_so_that_fo
     monkeypatch.setattr(remote, "live_backend", lambda command, download, upload: agents.backend())
     try:
         with pytest.raises(SystemExit) as stopped:
-            cli.cmd_telegram(argparse.Namespace(unpair=False))
+            cli.cmd_telegram(argparse.Namespace(action=None, unpair=False))
         assert signal.getsignal(signum) is not signal.SIG_DFL and caught == []  # the signal is not left for the next test
     finally:
         for s, handler in before.items():

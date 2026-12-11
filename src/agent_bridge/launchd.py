@@ -14,6 +14,7 @@ import os
 import plistlib
 import re
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,16 +24,30 @@ from . import proc, store
 
 PREFIX = "com.merlinh0.agent-bridge."
 SPAWN_SECONDS = 60  # one launchctl call; unmeasured, it answers at once
-# The variables that move where agent-bridge, omp and gh keep their files. A plist is readable by every account: only names
-# that hold a location go in it.
-LOCATIONS = (
+EXIT_TIMEOUT = (
+    5  # seconds launchd gives a job to end after SIGTERM, then kills it: `exit timeout = 5` in `launchctl print` on macOS 27.0.1
+)
+STOP_MARGIN_SECONDS = 5  # how long past that `unload` still waits for a job to be gone: unmeasured
+STOP_POLL_SECONDS = 0.5
+# The variables that decide where agent-bridge, omp, gh, forge and Tern keep their files and which of them it runs. A plist is
+# readable by every account: only names that hold a location or a choice go in it, never one that can hold a credential.
+PASS_THROUGH = (
     "AGENT_BRIDGE_HOME",
     "AGENT_BRIDGE_GH",
     "AGENT_BRIDGE_OMP",
+    "AGENT_BRIDGE_TERN",
+    "AGENT_BRIDGE_CLAUDE",
+    "AGENT_BRIDGE_OVNFS",
+    "AGENT_BRIDGE_FORGE",
+    "AGENT_BRIDGE_ISOLATION",
+    "AGENT_BRIDGE_TERN_SESSION",
+    "AGENT_BRIDGE_OMP_SESSIONS",
     "PI_CODING_AGENT_DIR",
     "OMP_PROFILE",
     "GH_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
     "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",  # where forge's inbox is: the bot and forge must agree
 )
 
 
@@ -103,6 +118,8 @@ class Job:
     spawn: proc.Spawn
     machine: Machine
     out: Callable[[str], None]
+    pause: Callable[[float], None] = time.sleep
+    stop_seconds: float = EXIT_TIMEOUT + STOP_MARGIN_SECONDS  # how long `unload` waits for the job to be gone
 
     @property
     def plist_path(self) -> Path:
@@ -110,7 +127,7 @@ class Job:
 
     def environment(self) -> dict[str, str]:
         environment = {"PATH": self.env.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home)}
-        environment |= {name: self.env[name] for name in LOCATIONS if self.env.get(name)}
+        environment |= {name: self.env[name] for name in PASS_THROUGH if self.env.get(name)}
         return environment
 
     def plist(self, arguments: Sequence[str], log: Path, extra: Mapping[str, object]) -> str:
@@ -148,8 +165,17 @@ class Job:
         return parse_service(done.out) if done is not None else None
 
     def unload(self) -> None:
-        if self.loaded() is not None and (done := self.launchctl("bootout", self._target())).code != 0:
+        """Boot the job out and wait until it is gone. `launchctl bootout` returns at once, while the job's process still ends
+        (launchd sends SIGTERM and kills it after its exit timeout); a `bootstrap` before it is gone fails."""
+        if self.loaded() is None:
+            return
+        if (done := self.launchctl("bootout", self._target())).code != 0:
             raise LaunchdError(f"launchctl bootout {self.label} failed ({done.code}): {clip(done.err or done.out)}")
+        for _ in range(int(self.stop_seconds / STOP_POLL_SECONDS)):
+            if self.loaded() is None:
+                return
+            self.pause(STOP_POLL_SECONDS)
+        raise LaunchdError(f"{self.label} is still stopping {self.stop_seconds:.0f} s after launchctl bootout")
 
     def load(self) -> None:
         done = self.launchctl("bootstrap", f"gui/{self.machine.uid}", str(self.plist_path))
@@ -165,8 +191,9 @@ class Job:
             return "missing"
         return "up to date" if path.read_text(encoding="utf-8") == wanted else "differs"
 
-    def apply(self, wanted: str, description: str) -> None:
-        """Make launchd run `wanted`: write the plist when it differs (unloading the job it replaces), load the job if it is not."""
+    def apply(self, wanted: str, description: str) -> bool:
+        """Make launchd run `wanted`: write the plist when it differs (unloading the job it replaces), load the job if it is not.
+        True when the job was started by this call, False when it was already loaded and the plist is as it should be."""
         path = self.plist_path
         changed = self.plist_state(wanted) != "up to date"
         if changed:
@@ -179,8 +206,10 @@ class Job:
         if self.loaded() is None:
             self.load()
             self.out(f"  loaded   {self.label}: {description}")
-        elif not changed:
+            return True
+        if not changed:
             self.out("Nothing to change.")
+        return False
 
     def remove(self, absent: str, kept: str) -> int:
         """Unload the job and delete its own plist (and no other file). `absent` is said when there was nothing to remove."""

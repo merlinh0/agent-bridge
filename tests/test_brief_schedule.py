@@ -4,49 +4,18 @@ from __future__ import annotations
 
 import json
 import plistlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 from brief_world import write_prefs
+from launchd_world import FakeLaunchd
 
 from agent_bridge import brief, brief_schedule, cli, launchd, proc, store
 
 UID = 501
 LABEL = "com.merlinh0.agent-bridge.brief"
 COMMAND = ("/opt/ab/agent-bridge", "brief", "run")
-
-
-class FakeLaunchd:
-    """launchctl as macOS answers it, for the three verbs the job uses: a service is loaded or it is not."""
-
-    def __init__(self) -> None:
-        self.loaded: dict[str, str] = {}  # label → what `launchctl print` says
-        self.calls: list[list[str]] = []
-
-    def __call__(
-        self, argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeout: float = 60, cwd: object = None
-    ) -> proc.Done:
-        assert argv[0] == "launchctl", argv
-        self.calls.append(list(argv))
-        verb, *rest = argv[1:]
-        if verb == "print":
-            label = rest[0].split("/", 2)[2]
-            if label in self.loaded:
-                return proc.Done(0, self.loaded[label], "")
-            return proc.Done(113, "", "Could not find service")
-        if verb == "bootstrap":
-            assert rest[0] == f"gui/{UID}" and Path(rest[1]).is_file()  # the plist is written before it is loaded
-            label = Path(rest[1]).name.removesuffix(".plist")
-            if label in self.loaded:
-                return proc.Done(5, "", "Bootstrap failed: 5: Input/output error")
-            self.loaded[label] = "\truns = 0\n\tlast exit code = (never exited)\n"
-            return proc.Done(0, "", "")
-        assert verb == "bootout" and rest[0] == f"gui/{UID}/{LABEL}", argv
-        return proc.Done(0, "", "") if self.loaded.pop(LABEL, None) is not None else proc.Done(3, "", "No such process")
-
-    def verbs(self) -> list[str]:
-        return [f"{c[1]} {c[-1].rsplit('/', 1)[-1]}" for c in self.calls if c[1] != "print"]
 
 
 class Mac:

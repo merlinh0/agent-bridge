@@ -7,6 +7,7 @@ starting again. The kernel drops a lock when its process ends however it ends: t
 
 from __future__ import annotations
 
+import argparse
 import os
 import signal
 import subprocess
@@ -118,7 +119,7 @@ def test_the_bot_starts_over_a_stale_pid_and_is_refused_while_another_runs(state
     monkeypatch.setattr(remote.Bridge, "run_forever", fake_run)
 
     with pytest.raises(Stop):
-        cli.cmd_telegram(type("Args", (), {"unpair": False})())
+        cli.cmd_telegram(argparse.Namespace(action=None, unpair=False))
 
     assert started == [botlock.Holder(os.getpid())]  # it held the lock while it ran
     assert botlock.holder() is None  # and let go of it
@@ -126,11 +127,60 @@ def test_the_bot_starts_over_a_stale_pid_and_is_refused_while_another_runs(state
     child = spawn_holder()
     try:
         with pytest.raises(botlock.Busy, match="Telegram allows one poller per bot"):
-            cli.cmd_telegram(type("Args", (), {"unpair": False})())
+            cli.cmd_telegram(argparse.Namespace(action=None, unpair=False))
     finally:
         child.kill()
         child.wait()
     deadline = time.monotonic() + 5
     while botlock.holder() is not None and time.monotonic() < deadline:
         time.sleep(0.01)
+    assert botlock.holder() is None
+
+
+# --- a bot of the version before the lock ---------------------------------------------------------------------------------------
+
+
+def spawn_called(name: str) -> subprocess.Popen:
+    """A live process whose command line is `name` (what `ps` shows), and that holds no lock."""
+    child = subprocess.Popen(["bash", "-c", f'exec -a "{name}" cat'], stdin=subprocess.PIPE)  # argv is just the name
+    deadline = time.monotonic() + 5
+    while (
+        name
+        not in subprocess.run(["ps", "-o", "command=", "-p", str(child.pid)], capture_output=True, text=True, check=False).stdout
+    ):
+        assert time.monotonic() < deadline, "the process never took its name"
+        time.sleep(0.02)
+    return child
+
+
+def test_a_bot_of_the_version_before_the_lock_is_still_a_running_bot(state):
+    # It wrote its pid into the file and holds nothing. Left unseen, `telegram install` would start a second bot beside it.
+    old = spawn_called("/opt/ab/agent-bridge telegram")
+    try:
+        lock_file().write_text(str(old.pid))
+
+        assert botlock.holder() == botlock.Holder(old.pid)
+        with pytest.raises(botlock.Busy, match=f"already running \\(pid {old.pid}\\)"):
+            botlock.hold().__enter__()
+        with pytest.raises(SystemExit, match=f"the bot is running \\(pid {old.pid}\\)"):
+            cli.main(["telegram", "--unpair"])
+    finally:
+        old.kill()
+        old.wait()
+
+    assert botlock.holder() is None  # gone: the pid in the file means nothing again
+
+
+def test_only_a_process_that_runs_the_bot_counts_a_pid_that_something_else_has_does_not(state):
+    # `telegram status`, `install` and any other process can have the pid a crash left in the file.
+    for name in ("/opt/ab/agent-bridge telegram status", "/opt/ab/agent-bridge telegram install", "/usr/bin/sleep"):
+        other = spawn_called(name)
+        try:
+            lock_file().write_text(str(other.pid))
+            assert botlock.holder() is None, name
+        finally:
+            other.kill()
+            other.wait()
+
+    lock_file().write_text(str(os.getpid()))  # this process, whatever it is called
     assert botlock.holder() is None

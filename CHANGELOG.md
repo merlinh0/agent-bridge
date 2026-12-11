@@ -147,3 +147,11 @@
   only reach a log nobody reads, and pairing closes after 10 minutes), after taking the lock, so a second bot is still told that
   one runs. When its output is a file or a pipe every line starts with the time (ISO 8601, UTC offset), and it logs `Starting the
   bot (pid …)` and what stopped it (`Stopped by SIGTERM.`). On a terminal nothing changes but the first line.
+- `agent-bridge telegram install | remove | status`: the bot as a launchd job, `caffeinate -s agent-bridge telegram` (the Mac stays
+  awake on AC power only; caffeinate execs the bot, so SIGTERM reaches it and its exit code is the job's), started at login and
+  again 30 s after a failure, not after a clean stop, `ExitTimeOut` 15 s, log `telegram.log`. `install` refuses when the bot is not
+  paired, has no token in the Keychain, or a bot runs outside launchd (`botlock` also recognises a bot of the version before the
+  lock, by its command line), then waits until the bot logs that it is connected, or shows the end of its log when it stopped.
+  `launchctl bootout` returns before the job is gone and a `bootstrap` then fails, so unloading waits for it (the brief's job too).
+  The launchd environment now also carries `AGENT_BRIDGE_TERN`, `_TERN_SESSION`, `_CLAUDE`, `_OVNFS`, `_FORGE`, `_ISOLATION`,
+  `_OMP_SESSIONS`, `CLAUDE_CONFIG_DIR` and `XDG_STATE_HOME` when the installing shell sets them, for the brief's job as well.

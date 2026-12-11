@@ -8,6 +8,9 @@ triggers have a state of their own, and the job's is the one at the top.
 
 from __future__ import annotations
 
+import pytest
+from launchd_world import FakeLaunchd, running
+
 from agent_bridge import launchd
 
 RUNNING = """gui/502/dev.example.serve = {
@@ -106,3 +109,55 @@ def test_text_that_is_not_a_service_says_nothing_and_a_nested_line_is_never_the_
     assert launchd.parse_service("x") == nothing  # the brief's tests load a job with this text
     assert launchd.parse_service("\t\tstate = active\n\t\tpid = 7\n\t\truns = 9\n") == nothing
     assert launchd.parse_service("\truns = many\n\tpid = none\n\tlast exit code = soon\n") == nothing
+
+
+# --- unloading a job whose process takes time to end -------------------------------------------------------------------------
+
+LABEL = launchd.label("probe")
+
+
+def make_job(tmp_path, fake: FakeLaunchd, pauses: list[float], stop_seconds: float = 10) -> launchd.Job:
+    job = launchd.Job(
+        LABEL, tmp_path / "LaunchAgents", tmp_path, {}, fake, launchd.Machine("darwin", 501), lambda line: None,
+        pauses.append, stop_seconds,
+    )  # fmt: skip
+    job.plist_path.parent.mkdir(parents=True)
+    job.plist_path.write_text("plist")
+    return job
+
+
+def test_boot_out_returns_before_the_job_is_gone_and_unload_waits_for_it_so_that_the_next_load_works(tmp_path):
+    # Measured on macOS 27.0.1: `launchctl bootout` returned at once while the job's process ended (a SIGTERM handler that took 8 s),
+    # and the service answered `print` until it had. A `bootstrap` at that moment fails with `Bootstrap failed: 5`.
+    fake = FakeLaunchd()
+    fake.lingering = 3
+    fake.loaded[LABEL] = running(100)
+    pauses: list[float] = []
+    job = make_job(tmp_path, fake, pauses)
+
+    job.unload()
+    job.load()  # would fail while the old job is still there
+
+    assert pauses == [launchd.STOP_POLL_SECONDS] * 3
+    assert fake.verbs() == [f"bootout {LABEL}", f"bootstrap {LABEL}.plist"]
+
+
+def test_a_job_that_does_not_go_is_an_error_that_says_how_long_it_was_given(tmp_path):
+    fake = FakeLaunchd()
+    fake.lingering = 10_000
+    fake.loaded[LABEL] = running(100)
+    pauses: list[float] = []
+
+    with pytest.raises(launchd.LaunchdError, match=rf"{LABEL} is still stopping 2 s after launchctl bootout"):
+        make_job(tmp_path, fake, pauses, stop_seconds=2).unload()
+
+    assert len(pauses) == 4  # 2 s in half-second steps
+
+
+def test_unloading_a_job_that_is_not_loaded_asks_nothing_more(tmp_path):
+    fake = FakeLaunchd()
+    pauses: list[float] = []
+
+    make_job(tmp_path, fake, pauses).unload()
+
+    assert fake.verbs() == [] and pauses == []
