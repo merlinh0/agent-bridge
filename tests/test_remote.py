@@ -3382,6 +3382,41 @@ def test_a_damaged_record_of_an_apply_is_refused(settings):
             remote.Settings.load(settings)
 
 
+def test_an_item_nested_too_deep_is_said_once_and_does_not_stop_the_others_from_being_posted(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    bad = "ab000000000000ff"
+    agents.inbox.mkdir(exist_ok=True)
+    (agents.inbox / f"{bad}.json").write_text("[" * 50_000)  # the parser gives up with RecursionError, which is a RuntimeError
+    agents.leave("A good one")
+
+    b.tick()
+    b.tick()
+
+    texts = [p["text"] for p in sent_items(api)]
+    assert texts.count(f"⚠ forge inbox item {bad} is not JSON; it is not shown") == 1
+    assert "A good one\n\nSeen in PR #12 and PR #19." in texts
+
+
+def test_a_result_nested_too_deep_is_not_a_result_and_neither_a_start_nor_a_tap_breaks_on_it(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    # The bot was stopped while forge applied the answer: the record is saved, and forge left a result that is not one.
+    (agents.inbox / f"{rid}.answer").write_text("approve")
+    (agents.inbox / f"{rid}.result").write_text("[" * 50_000)
+    record = {"action": "approve", "message_id": posted, "text": text, "entities": api.entities[posted]}
+    settings.write_text(json.dumps({**json.loads(settings.read_text()), "applying": {rid: record}}))
+
+    log: list[str] = []
+    again = bridge(api, agents, settings, log)
+
+    assert api.messages[posted] == text and posted in api.markups
+    assert api.sent()[-1] == "⚠ the bot was stopped while forge was applying it. Your answer is kept: tap Approve again to retry."
+    assert log == [f"forge's result for {rid} was not used: this item has a result file that is not what forge writes"]
+    tap(again, api, f"approve:{rid}", posted, update_id=next(fresh_update))
+    assert api.messages[posted] == f"{text}\n\n⚠ This item has a result file that is not what forge writes: nothing was done."
+    assert agents.applied == []
+
+
 def test_the_live_backend_looks_in_forges_state_directory_and_runs_forge_from_the_home_directory(tmp_path, monkeypatch):
     home, state, bin_dir = tmp_path / "home", tmp_path / "xdg", tmp_path / "bin"
     inbox_dir = state / "forge" / "inbox"

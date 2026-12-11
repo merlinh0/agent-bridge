@@ -1401,8 +1401,11 @@ class Bridge:
                 continue
             try:
                 found = inbox.read_result(directory, rid)
-            except (inbox.ItemError, OSError):
+            except (inbox.ItemError, OSError) as e:  # a result that cannot be read is no result: the apply counts as stopped
                 found = None
+                self.log(
+                    f"forge's result for {rid} was not used: " + (f"this item {e}" if isinstance(e, inbox.ItemError) else str(e))
+                )
             error = "" if found is not None else "the bot was stopped while forge was applying it"
             self._settle_apply(rid, pending["action"], pending, None, "", error)
 

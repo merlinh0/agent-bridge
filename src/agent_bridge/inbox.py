@@ -95,7 +95,7 @@ def read_item(path: Path, rid: str) -> Item:
         raise FileNotFoundError(rid)
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError (a RuntimeError): nested deeper than the parser follows
         raise ItemError("is not JSON") from None
     if not isinstance(data, dict):
         raise ItemError("is not a JSON object")
@@ -138,7 +138,7 @@ def read_result(path: Path, rid: str) -> Result | None:
         return None
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("ok"), bool) or not isinstance(data.get("message"), str):
         raise ItemError("has a result file that is not what forge writes")

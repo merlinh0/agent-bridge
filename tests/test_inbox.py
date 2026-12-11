@@ -125,6 +125,8 @@ def test_actions_are_offered_in_one_order_whatever_forge_wrote(tmp_path):
     ("data", "phrase"),
     [
         ("not json", "is not JSON"),
+        pytest.param("[" * 50_000, "is not JSON", id="arrays nested deeper than the parser follows"),
+        pytest.param('{"a":' * 12_000, "is not JSON", id="objects nested deeper than the parser follows"),
         ("[1]", "is not a JSON object"),
         (item(version=2), "version this agent-bridge does not read"),
         (item(version=True), "version this agent-bridge does not read"),
@@ -220,6 +222,8 @@ def test_a_result_is_what_forge_wrote_and_anything_else_is_refused(tmp_path):
         {"ok": 1, "message": "x"},
         {"ok": True},
         {"ok": True, "message": 3},
+        "[" * 50_000,  # nested deeper than the parser follows: RecursionError, not ValueError
+        '{"a":' * 12_000,
     ):
         leave(tmp_path, bad, f"{RID}.result")
         with pytest.raises(inbox.ItemError, match="not what forge writes"):
