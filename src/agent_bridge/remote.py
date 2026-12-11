@@ -45,7 +45,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from . import inbox, ledger, store
+from . import inbox, ledger, store, tern
 from .agents import BUSY, STEWARD_SKILL
 from .telegram import (
     JPEG_SIGNATURE,
@@ -374,6 +374,10 @@ class Bridge:
         self.orphans: set[str] = set()  # item ids whose forge outlived the bot that started it, said once
         self.applying: dict[str, Run] = {}  # forge answers that a thread of this process is applying: item id → it
         self.finished: queue.SimpleQueue[tuple[str, int | None, str, str]] = queue.SimpleQueue()  # (id, exit code, stderr, error)
+        self.tern_closed = False  # Tern could not be used at the last check: said once per outage, and once when it is back
+        self.baseline_pending = (
+            False  # started with Tern closed: the first look at the agents is where the bot starts from, not news
+        )
 
     # ------------------------------------------------------------ lifecycle
 
@@ -392,12 +396,14 @@ class Bridge:
                 raise
             self.topics_enabled = False
             self.log(f"Topics are not available ({e}); every message goes to the main chat.")
-        statuses = self.backend.statuses()
+        try:
+            statuses = self.backend.statuses()
+        except tern.TernClosed as e:  # a launchd job starts before the user has opened Tern: the bot listens, and says so
+            self._tern_gone(e)
+            self.baseline_pending = True
+            return
         self._sync_topics(statuses)
-        for status in statuses:
-            self.seen[status["name"]] = status["state"]
-            if status.get("warning"):
-                self.warned.add(status["name"])
+        self._remember(statuses)
         self._settle_orphans()
 
     def run_forever(self) -> None:
@@ -407,7 +413,7 @@ class Bridge:
             while True:
                 try:
                     self.poll()
-                    self.tick()
+                    self._check()
                 except TelegramError as e:
                     if e.status in FATAL_STATUSES:
                         raise
@@ -422,6 +428,33 @@ class Bridge:
         self.log(f"{why}; retrying in {RETRY_SECONDS}s")
         time.sleep(RETRY_SECONDS)
 
+    def _check(self) -> None:
+        """`tick`, except that a Tern that is not open is not a reason to stop listening: the updates are still taken and handled
+        (what needs Tern answers that it is not open), and the outage is logged once, and again once it is over."""
+        try:
+            self.tick()
+        except tern.TernClosed as e:
+            self._tern_gone(e)
+            return
+        if self.tern_closed:
+            self.tern_closed = False
+            self.log("Tern is open again.")
+
+    def _tern_gone(self, e: tern.TernClosed) -> None:
+        if not self.tern_closed:
+            self.tern_closed = True
+            why = _clip(" ".join((e.reason or str(e)).split()), 200)
+            self.log(
+                f"Tern cannot be used ({why}); the bot goes on listening, and what needs Tern says so. Said once, until it is back."
+            )
+
+    def _remember(self, statuses: list[dict]) -> None:
+        """Where the agents are now: what later changes are told from."""
+        for status in statuses:
+            self.seen[status["name"]] = status["state"]
+            if status.get("warning"):
+                self.warned.add(status["name"])
+
     def poll(self, timeout: int | None = None) -> None:
         if timeout is None:
             timeout = APPLYING_POLL_SECONDS if self.applying or self.settings.applying else POLL_SECONDS
@@ -432,7 +465,7 @@ class Bridge:
             return
         # Post what finished before acting on new messages: a message to the orchestrator would make it
         # busy again and hide the reply it just finished.
-        self.tick()
+        self._check()
         for update in updates:
             # Acknowledge first: an update that makes a handler fail is not replayed forever,
             # and a command that acts (a message to an agent) is never run twice.
@@ -584,6 +617,9 @@ class Bridge:
         A change is recorded only once its message is sent, so a failed send is retried on the next check.
         """
         statuses = self.backend.statuses()
+        if self.baseline_pending:
+            self._remember(statuses)
+            self.baseline_pending = False
         self._sync_topics(statuses)
         self._forget(statuses)
         asking = self._ask_confirmations()  # an agent that waits for the user's answer is not stuck

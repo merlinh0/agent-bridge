@@ -22,6 +22,7 @@ import pytest
 from agent_bridge import botlock, cli, inbox, ledger, remote, store, telegram
 from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
+from agent_bridge.tern import CLOSED, TernClosed
 
 ME, STRANGER = 111, 999
 # The bot's wall clock, unless a test is about the weekly digest: Monday 7 December 2026, 08:00 in Paris, an hour before it is due.
@@ -178,15 +179,27 @@ class FakeAgents:
         self.ledger_settle_error: Exception | None = None
         self.item_ids = itertools.count(0xAB00000000000001)
         self.request_ids = itertools.count(0xAB000001)
+        self.tern_closed = False  # Tern is not open: what reads or types into agents fails as the real thing does
+
+    def _statuses(self) -> list[dict]:
+        if self.tern_closed:
+            raise TernClosed(reason="`tern inspect --json …` failed (1): Tern is not running")
+        return [{"model": "m", **s} for s in self.states.values()]
+
+    def _to_orchestrator(self, text: str) -> str:
+        if self.tern_closed:
+            raise TernClosed(reason="`tern inspect --json …` failed (1): Tern is not running")
+        self.to_orchestrator.append(text)
+        return "typed into live session"
 
     def backend(self) -> Backend:
         return Backend(
-            statuses=lambda: [{"model": "m", **s} for s in self.states.values()],
+            statuses=self._statuses,
             report=self._report,
             diff_stat=lambda name: f"{name}: 2 files changed",
             screen=lambda name: f"{name} screen",
             message_agent=self._message_agent,
-            message_orchestrator=lambda text: self.to_orchestrator.append(text) or "typed into live session",
+            message_orchestrator=self._to_orchestrator,
             ship=self._ship,
             steward_repos=self._steward_repos,
             steward_skill=lambda name: name in self.skills,
@@ -3912,3 +3925,76 @@ def test_a_stopped_agents_open_pull_request_is_read_again_until_it_ends_and_a_fa
     assert [line for line in log if line.startswith("Ledger:")] == [
         "Ledger: could not read old's pull request: gh: bad credentials"
     ]
+
+
+# ---------------------------------------------------------------- Tern is not open (a launchd job starts before the user opens it)
+
+TERN_CLOSED = f"⚠ {CLOSED}"
+
+
+def test_messages_and_taps_are_handled_while_tern_is_closed_and_what_needs_tern_says_so(api, agents, settings):
+    agents.tern_closed = True
+    b = Bridge(api, agents.backend(), paired(settings), [].append)
+    b.start()  # a launchd job starts before the user has opened Tern: the bot must not stop
+
+    receive(b, api, text_update(1, "/status"), text_update(2, "build me a thing"), text_update(3, "/help"))
+
+    assert json.loads(settings.read_text())["offset"] == 4  # taken, not fetched again at the next poll
+    assert api.sent()[:2] == [TERN_CLOSED, TERN_CLOSED] and len(api.sent()) == 3  # /help needs no Tern
+    assert api.reactions() == [] and agents.to_orchestrator == []  # nothing was delivered, and the user is told so
+
+
+def test_a_bot_that_loses_tern_says_so_once_and_says_when_it_is_back(api, agents, settings):
+    log: list[str] = []
+    b = bridge(api, agents, paired(settings), log)
+    outages = lambda: sum("Tern cannot be used" in line for line in log)
+
+    agents.tern_closed = True
+    for n in (1, 2, 3):
+        receive(b, api, text_update(n, "/help"))
+    assert outages() == 1
+
+    agents.tern_closed = False
+    receive(b, api, text_update(4, "/help"))
+    receive(b, api, text_update(5, "/help"))
+    assert log.count("Tern is open again.") == 1
+
+    agents.tern_closed = True
+    receive(b, api, text_update(6, "/help"))
+    assert outages() == 2  # a new outage is said again
+
+
+def test_the_loop_goes_on_listening_while_tern_is_closed_and_does_not_log_every_pass(api, agents, settings, monkeypatch):
+    class Stops(FakeApi):
+        polls = 0
+
+        def __call__(self, method: str, params: dict) -> object:
+            if method == "getUpdates":
+                self.polls += 1
+                if self.polls > 4:
+                    raise KeyboardInterrupt
+            return super().__call__(method, params)
+
+    api = Stops()
+    log: list[str] = []
+    monkeypatch.setattr(remote.time, "sleep", lambda seconds: None)
+    agents.tern_closed = True
+    b = Bridge(api, agents.backend(), paired(settings), log.append)
+
+    with pytest.raises(KeyboardInterrupt):
+        b.run_forever()
+
+    assert "Listening. Stop with Ctrl-C." in log
+    assert sum("Tern cannot be used" in line for line in log) == 1 and not any("checking the agents failed" in l for l in log)
+
+
+def test_the_agents_found_when_tern_opens_are_where_the_bot_starts_from_and_not_news(api, agents, settings):
+    agents.set("fix-login", "idle")
+    agents.tern_closed = True
+    b = Bridge(api, agents.backend(), paired(settings), [].append, wall=EARLY)  # not the week's digest day
+    b.start()
+
+    agents.tern_closed = False
+    receive(b, api, text_update(1, "/help"))
+
+    assert b.seen == {"fix-login": "idle"} and api.sent() == [remote.HELP]  # no "✅ fix-login: finished its turn"

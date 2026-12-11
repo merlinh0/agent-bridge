@@ -155,3 +155,9 @@
   `launchctl bootout` returns before the job is gone and a `bootstrap` then fails, so unloading waits for it (the brief's job too).
   The launchd environment now also carries `AGENT_BRIDGE_TERN`, `_TERN_SESSION`, `_CLAUDE`, `_OVNFS`, `_FORGE`, `_ISOLATION`,
   `_OMP_SESSIONS`, `CLAUDE_CONFIG_DIR` and `XDG_STATE_HOME` when the installing shell sets them, for the brief's job as well.
+- The bot no longer stops listening when Tern is not open (a launchd job starts before the user has opened it): `poll()` ran `tick()`
+  before handling the updates, `tick()` raised, the offset never advanced and every message, forge tap and Envoyer tap was fetched
+  again and dropped until Tern came back, then all ran stale. `tern.scan` and `spawn_tab` raise `TernClosed` when Tern cannot be reached
+  or has no window; the bot logs the outage once (and once when it is over), still handles the updates, answers what needs Tern with
+  `⚠ Tern is not open: …`, and does not announce the agents it finds when Tern opens (a bot started with Tern closed takes them as its
+  starting point). The periodic checks wait for Tern.

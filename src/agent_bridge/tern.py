@@ -16,6 +16,17 @@ from . import proc
 
 EXE = proc.find_executable("tern", os.environ.get("AGENT_BRIDGE_TERN"), "/Applications/Tern.app/Contents/MacOS/tern")
 
+CLOSED = "Tern is not open: open it, with a window, and try again"
+
+
+class TernClosed(RuntimeError):
+    """Tern cannot be used right now: it is not running, or no window is open to show a tab in. The message is for whoever asked;
+    `reason` is what Tern's command line tool said, for a log."""
+
+    def __init__(self, message: str = CLOSED, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 def tern(*args: str, window: str | None = None, check: bool = True) -> str:
     if not EXE:
@@ -28,6 +39,14 @@ def tern(*args: str, window: str | None = None, check: bool = True) -> str:
 
 def _inspect(window: str | None) -> dict:
     return json.loads(tern("inspect", "--json", window=window))
+
+
+def _first_view() -> dict:
+    """What `tern inspect` shows to a process that names no window. Raises TernClosed when Tern cannot be reached at all."""
+    try:
+        return _inspect(None)
+    except RuntimeError as e:
+        raise TernClosed(reason=str(e)) from e
 
 
 def in_pane() -> bool:
@@ -51,7 +70,7 @@ def scan() -> dict[int, dict]:
 
     Raises if a window cannot be read: a partial view would make a running agent look closed.
     """
-    first = _inspect(None)
+    first = _first_view()
     windows = _open_windows(first)
     # What `first` shows is the window of the pane this runs in, or else the first window: it stands for the only open window
     # only when it is that one. Otherwise each window is read by its key (block ids are only valid in their own window).
@@ -90,9 +109,9 @@ def _where(session: str) -> tuple[str | None, bool]:
     """
     if in_pane():
         return None, session in _sessions(None)
-    windows = _open_windows(_inspect(None))
+    windows = _open_windows(_first_view())
     if not windows:
-        raise RuntimeError("Tern has no window open, so a new tab would be shown nowhere: open a Tern window and try again")
+        raise TernClosed("Tern has no window open, so a new tab would be shown nowhere: open a Tern window and try again")
     for window in windows:
         if session in _sessions(window):
             return window, True

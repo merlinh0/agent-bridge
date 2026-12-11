@@ -185,3 +185,30 @@ def test_several_windows_are_each_read_by_key_and_none_open_reads_what_the_cli_s
 
     none = TernCli({"": {"agents": [9]}}, open=set()).install(monkeypatch)
     assert sorted(tern.scan()) == [9] and none.verbs() == ["inspect"]
+
+
+# --- Tern is not open --------------------------------------------------------------------------------------------------------
+
+
+class ClosedTern(TernCli):
+    """Tern is not running: its command line tool fails as any command does when its program cannot be reached."""
+
+    def run(self, args: list[str], *, check: bool = True, **_: object) -> str:
+        raise RuntimeError("`/fake/tern inspect --json …` failed (1): Tern is not running")
+
+
+def test_a_tern_that_cannot_be_reached_is_said_in_one_line_and_what_the_tool_said_is_kept(monkeypatch, outside):
+    ClosedTern({}, open=set()).install(monkeypatch)
+
+    with pytest.raises(tern.TernClosed, match=r"^Tern is not open: open it, with a window, and try again$") as scanned:
+        tern.scan()
+    assert "Tern is not running" in scanned.value.reason  # for a log, not for the person who asked
+    with pytest.raises(tern.TernClosed, match="^Tern is not open"):
+        tern.spawn_tab("agents", "/work", ["omp"], "t")
+
+
+def test_no_window_open_is_tern_not_being_usable_too(monkeypatch, outside):
+    TernCli({}, open=set()).install(monkeypatch)
+
+    with pytest.raises(tern.TernClosed, match="no window open"):
+        tern.spawn_tab("agents", "/work", ["omp"], "t")
