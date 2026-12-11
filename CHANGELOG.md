@@ -168,3 +168,6 @@
 - `telegram install` waits for the bot's `Listening.` line after its own `Starting the bot (pid N)` (N is the job's pid), not for
   `Telegram bot @…`: that line is logged right after getMe, before the commands are registered and Tern is read, so a bot that failed
   there was reported as running. A line of another start (the job it replaced, a restart) does not count.
+- `telegram install` checks the token the way the job will read it, from the Keychain only: it read `AGENT_BRIDGE_TELEGRAM_TOKEN` from
+  the installing shell, which the plist (rightly) never carries, so a bot with its token only there passed the check, was installed,
+  and failed to start every 30 s.

@@ -227,6 +227,7 @@ def live(command: list[str]) -> Scheduler:
         launchd.Machine(),
         print,
         paired=lambda: remote.Settings.load(store.STATE / "telegram.json").user_id is not None,
-        check_token=lambda: telegram.read_token(os.environ),
+        # Not the shell's AGENT_BRIDGE_TELEGRAM_TOKEN: the plist carries none, so the job reads the Keychain, and so does this check.
+        check_token=lambda: telegram.read_token({}),
         holder=botlock.holder,
     )

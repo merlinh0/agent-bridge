@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import dataclasses
 import plistlib
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 from launchd_world import FakeLaunchd, running, waiting
 
-from agent_bridge import bot_schedule, botlock, cli, inbox, launchd, remote, store
+from agent_bridge import bot_schedule, botlock, cli, inbox, launchd, remote, store, telegram
 
 UID = 501
 LABEL = "com.merlinh0.agent-bridge.telegram"
@@ -402,3 +403,24 @@ def test_a_line_of_another_start_is_not_this_starts(mac):
 
     assert any("has not finished starting after 20 s" in line for line in mac.lines)
     assert not any("listening as" in line for line in mac.lines)
+
+
+def test_the_token_check_sees_what_the_job_will_see_the_keychain_and_not_the_installing_shells_variable(monkeypatch):
+    # The plist never carries AGENT_BRIDGE_TELEGRAM_TOKEN (every account can read a plist): a bot whose token is only in the shell
+    # that runs `install` would pass this check and then fail to start, every 30 s, for ever.
+    shell_token = "123456:" + "A" * 35
+    monkeypatch.setenv("AGENT_BRIDGE_TELEGRAM_TOKEN", shell_token)
+    monkeypatch.setattr(telegram.sys, "platform", "darwin")
+    keychain = {"returncode": 44, "stdout": ""}  # security: the item could not be found
+    monkeypatch.setattr(
+        telegram.subprocess,
+        "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, keychain["returncode"], keychain["stdout"], ""),
+    )
+    scheduler = bot_schedule.live(["/opt/ab/agent-bridge"])
+
+    with pytest.raises(RuntimeError, match="no Telegram bot token"):
+        scheduler.check_token()
+
+    keychain.update(returncode=0, stdout=shell_token + "\n")  # stored there: the job can read it
+    scheduler.check_token()
