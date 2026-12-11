@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import ssl
 import struct
 import urllib.error
 import urllib.request
@@ -68,6 +69,61 @@ def test_protocol_errors_never_reveal_the_token(monkeypatch):
         telegram.http_transport(TOKEN)("getMe", {})
 
     assert TOKEN not in str(caught.value) and "InvalidURL" in str(caught.value)
+
+
+def fail_with(monkeypatch, raised: BaseException) -> telegram.TelegramError:
+    def fail(request, timeout):
+        raise raised
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    with pytest.raises(telegram.TelegramError) as caught:
+        telegram.http_transport(TOKEN)("sendMessage", {"chat_id": 1, "text": "hi"})
+    return caught.value
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        OSError(8, "nodename nor servname provided, or not known"),  # no DNS: no network
+        ConnectionRefusedError(61, "Connection refused"),
+        TimeoutError("timed out"),  # no connection within the timeout (urlopen wraps this one: see the next test)
+        ssl.SSLCertVerificationError(1, "certificate verify failed"),
+    ],
+)
+def test_a_request_that_could_not_connect_never_reached_telegram(monkeypatch, reason):
+    # urlopen raises URLError only while it connects and writes the request: what Telegram got, if anything, is not a request
+    error = fail_with(monkeypatch, urllib.error.URLError(reason))
+
+    assert error.reached is False and error.status is None and TOKEN not in str(error)
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        TimeoutError(
+            "timed out"
+        ),  # the same exception, waiting for the answer: urlopen does not wrap it, and Telegram may have posted
+        ConnectionResetError(54, "Connection reset by peer"),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        http.client.BadStatusLine("''"),
+    ],
+)
+def test_a_request_that_was_sent_and_not_answered_may_have_reached_telegram(monkeypatch, raised):
+    error = fail_with(monkeypatch, raised)
+
+    assert error.reached is True and error.status is None and TOKEN not in str(error)
+
+
+def test_an_answer_from_telegram_has_reached_it_and_a_hand_made_error_is_taken_to_have(monkeypatch):
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"ok": false, "description": "no"}'))
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    with pytest.raises(telegram.TelegramError) as caught:
+        telegram.http_transport(TOKEN)("sendMessage", {})
+
+    assert caught.value.reached is True and caught.value.status == 400
+    assert telegram.TelegramError("sendMessage", "answered without a message id").reached is True  # unless it says otherwise
 
 
 def test_chunks_split_at_line_breaks_within_the_limit():

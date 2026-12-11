@@ -40,9 +40,13 @@ TOKEN_SHAPE = re.compile(r"[0-9]{5,}:[A-Za-z0-9_-]{30,}")  # what @BotFather iss
 
 
 class TelegramError(RuntimeError):
-    def __init__(self, method: str, detail: str, status: int | None = None) -> None:
+    def __init__(self, method: str, detail: str, status: int | None = None, *, reached: bool = True) -> None:
         super().__init__(f"Telegram {method} failed: {detail}")
         self.status = status
+        # False only when the request provably never left this machine (no connection could be made): Telegram cannot have
+        # acted on it, whatever it asked. True is "it may have been received": a timeout waiting for the answer, a dropped
+        # connection, an answer that cannot be read. A caller that must not send twice treats True as unknown.
+        self.reached = reached
 
 
 def read_token(env: Mapping[str, str]) -> str:
@@ -146,9 +150,12 @@ def _fetch(what: str, request: urllib.request.Request, timeout: float, limit: in
             return body
     except urllib.error.HTTPError as e:
         raise TelegramError(what, f"HTTP {e.code}: {_description(e.read())}", e.code) from None
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        reason = e.reason if isinstance(e, urllib.error.URLError) else e
-        raise TelegramError(what, f"{type(reason).__name__}: {reason}") from None
+    except urllib.error.URLError as e:
+        # urlopen raises URLError only while it connects and writes the request (DNS, a refused or timed-out connection, TLS):
+        # nothing Telegram could act on was sent. A failure while waiting for the answer is a bare OSError, below.
+        raise TelegramError(what, f"{type(e.reason).__name__}: {e.reason}", reached=False) from None
+    except (TimeoutError, OSError) as e:
+        raise TelegramError(what, f"{type(e).__name__}: {e}") from None
     except (http.client.HTTPException, ValueError) as e:
         # Only the type: some of these (InvalidURL) quote the request URL.
         raise TelegramError(what, f"{type(e).__name__} (connection dropped or unreadable response)") from None

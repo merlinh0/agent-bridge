@@ -588,10 +588,13 @@ def _send(
     try:
         message_id = deliver(api, chat, message.text, message.entities)
     except telegram.TelegramError as e:
-        if e.status is not None and 400 <= e.status < 500:  # Telegram answered, and said no: nothing was posted
+        refused = e.status is not None and 400 <= e.status < 500  # Telegram answered, and said no
+        if refused or not e.reached:  # ... or the request never left this Mac (no network): either way nothing was posted
             state.runs[day] = {"status": "failed", "reason": str(e), "started": now.isoformat(timespec="seconds")}
             state.save(state_path())
-            raise BriefError(f"Telegram refused the brief ({e}); the next run tries again") from None
+            if refused:
+                raise BriefError(f"Telegram refused the brief ({e}); the next run tries again") from None
+            raise BriefError(f"Telegram could not be reached ({e}); nothing was posted and the next run tries again") from None
         raise BriefError(
             f"Telegram did not confirm the brief ({e}): it may or may not be in the chat, so the next run posts a note"
         ) from None

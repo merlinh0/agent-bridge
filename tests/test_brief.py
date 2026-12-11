@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import fcntl
+import http.client
 import json
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -11,7 +14,7 @@ import pytest
 from brief_world import CHAT, GH, NOW, OMP, World, item, pair, pr, write_prefs
 from test_remote import FakeApi
 
-from agent_bridge import brief, store
+from agent_bridge import brief, store, telegram
 from agent_bridge.models import Models
 from agent_bridge.telegram import TelegramError
 
@@ -340,6 +343,76 @@ def test_a_connection_that_dropped_is_as_unconfirmed_as_a_bad_gateway(rig):
         rig.run()
 
     assert rig.state().runs[DAY]["status"] == "sending"
+
+
+TOKEN = "123456789:AAF-secret_token_0123456789abcdef"
+
+
+def through_urllib(rig: Rig, monkeypatch, raised: BaseException) -> None:
+    """The brief's real Telegram transport, over a `urlopen` that fails the way the network does: nothing else is faked."""
+
+    def fail(request, timeout):
+        raise raised
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    rig.ctx = brief.Context(**{**rig.ctx.__dict__, "api": lambda: telegram.http_transport(TOKEN)})
+
+
+def back_online(rig: Rig) -> None:
+    rig.ctx = brief.Context(**{**rig.ctx.__dict__, "api": lambda: rig.api})
+
+
+@pytest.mark.parametrize(
+    "offline",
+    [
+        urllib.error.URLError(OSError(8, "nodename nor servname provided, or not known")),  # no network at 08:30, after sleep
+        urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
+        urllib.error.URLError(TimeoutError("timed out")),  # no connection within the timeout
+    ],
+)
+def test_a_send_that_never_left_the_mac_is_known_not_to_be_posted_and_the_next_run_sends_the_brief(rig, monkeypatch, offline):
+    write_prefs({"github": True})
+    github(rig, [pr(1)])
+    through_urllib(rig, monkeypatch, offline)
+
+    with pytest.raises(brief.BriefError, match=r"could not be reached .*nothing was posted"):
+        rig.run()
+
+    state = rig.state()
+    assert state.runs[DAY]["status"] == "failed" and state.runs[DAY]["reason"].startswith("Telegram sendMessage failed: ")
+    assert state.ledger == {} and state.bookmarks == {} and TOKEN not in json.dumps(state.runs)
+    back_online(rig)
+
+    rig.run()  # the same day: not "an earlier run may already have posted it"
+
+    (posted,) = rig.posted()
+    assert posted["text"].startswith("Brief Fri 11 Dec") and "an earlier run may" not in posted["text"]
+    assert rig.state().runs[DAY]["status"] == "sent" and "acme/app#1" in rig.state().ledger["github"]
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        TimeoutError(
+            "timed out"
+        ),  # waiting for the answer: the same exception as a connect timeout, but urlopen does not wrap it
+        ConnectionResetError(54, "Connection reset by peer"),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+    ],
+)
+def test_a_request_that_was_sent_and_not_answered_is_noted_and_never_repeated(rig, monkeypatch, raised):
+    write_prefs({"github": True})
+    github(rig, [pr(1)])
+    through_urllib(rig, monkeypatch, raised)
+
+    with pytest.raises(brief.BriefError, match="did not confirm"):
+        rig.run()
+
+    assert rig.state().runs[DAY]["status"] == "sending"  # Telegram may have posted it
+    back_online(rig)
+    rig.run()
+    (note,) = rig.posted()
+    assert "an earlier run may already have posted today's brief" in note["text"] and rig.state().runs[DAY]["status"] == "noted"
 
 
 def test_a_message_telegram_refuses_is_known_not_to_be_posted_and_is_tried_again(rig):

@@ -124,7 +124,8 @@
   that could not be read keeps its bookmark and ledger and is named in a last line, never read as "nothing". Pull requests are
   read again, live, just before sending. One brief per date: the run record says `sending` before the call and `sent` with
   Telegram's message id after, the ledger and bookmarks change only then, a run that finds `sending` without an id posts a note
-  instead of a second brief. `max_cost` (USD, required) caps the omp reads of a whole brief. `--dry-run` prints the brief and
+  instead of a second brief, except after a send that never left the Mac (no network), which is recorded `failed` so that the next
+  run sends the brief (`TelegramError.reached` is False only for a failure while connecting). `max_cost` (USD, required) caps the omp reads of a whole brief. `--dry-run` prints the brief and
   writes nothing. `install` refuses when the Mac is not set to the zone of `brief.json`.
 - `confirm_gate.ts` has a read-only mode (`AGENT_BRIDGE_GATE_MODE=read-only`) for runs nobody can answer: an MCP tool that reads
   runs, every other call is refused at once, and no request file is ever written.
