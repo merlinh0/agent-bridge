@@ -286,3 +286,26 @@ def test_the_job_is_started_with_this_installations_launcher_and_a_failing_statu
 
     assert seen == [["/opt/ab/agent-bridge"]] and caught.value.code == 1
     assert real(["/opt/ab/agent-bridge"]).command == ("/opt/ab/agent-bridge", "brief", "run")
+
+
+def test_the_brief_moves_its_log_aside_when_it_has_grown_and_only_when_launchd_wrote_it(state, monkeypatch, capsys):
+    log = brief.log_path()
+    log.write_text("old\n" * 50)
+    ran = []
+    monkeypatch.setattr(brief, "live", lambda: "context")
+    monkeypatch.setattr(brief, "run", lambda ctx, dry_run=False: ran.append(ctx))
+    monkeypatch.setattr(launchd, "LOG_MAX_BYTES", 100)
+
+    cli.main(["brief", "run"])  # by hand: stdout is not the log
+    assert log.read_text() == "old\n" * 50 and not log.with_name("brief.log.1").exists()
+
+    out = log.open("a", encoding="utf-8", buffering=1)  # under launchd: stdout is the log
+    monkeypatch.setattr("sys.stdout", out)
+    cli.main(["brief", "run"])
+    out.close()
+
+    assert log.with_name("brief.log.1").read_text() == "old\n" * 50
+    assert log.read_text() == "brief.log was over 100 bytes: its earlier lines are in brief.log.1\n" and ran == [
+        "context",
+        "context",
+    ]

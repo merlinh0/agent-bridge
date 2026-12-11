@@ -280,7 +280,7 @@ def _why_stopped(code: object) -> str:
 def cmd_telegram(args: argparse.Namespace) -> None:
     """Run the Telegram bot in the foreground (messages go to the orchestrator, agents report back), or manage the launchd job that
     runs it without a terminal (`install`, `remove`, `status`)."""
-    from . import bot_schedule, botlock, remote, telegram
+    from . import bot_schedule, botlock, launchd, remote, telegram
 
     if args.action:
         if args.unpair:
@@ -300,6 +300,10 @@ def cmd_telegram(args: argparse.Namespace) -> None:
         settings.unlink(missing_ok=True)
         print("Unpaired. The next `agent-bridge telegram` prints a new pairing code.")
         return
+    if launchd.rotate_log(bot_schedule.log_path()):  # under launchd stdout is that file: it is moved aside when it has grown
+        _log(
+            f"{bot_schedule.log_path().name} was over {launchd.LOG_MAX_BYTES} bytes: its earlier lines are in {bot_schedule.log_path().name}.1"
+        )
     _log(f"Starting the bot (pid {os.getpid()})")  # in a log, the line an error follows says when it happened
     with botlock.hold():  # before anything else: two bots starting together must not both get as far as polling
         if remote.Settings.load(settings).user_id is None and not sys.stdin.isatty():
@@ -353,11 +357,15 @@ def _ends_on_signals() -> Iterator[None]:
 
 def cmd_brief(args: argparse.Namespace) -> None:
     """The daily brief on Telegram: `run` it now, or have launchd run it each morning (`install`, `remove`, `status`)."""
-    from . import brief, brief_schedule
+    from . import brief, brief_schedule, launchd
 
     if args.dry_run and args.action != "run":
         raise ValueError("--dry-run belongs to `agent-bridge brief run`")
     if args.action == "run":
+        if launchd.rotate_log(brief.log_path()):  # under launchd stdout is brief.log: it is moved aside when it has grown
+            print(
+                f"{brief.log_path().name} was over {launchd.LOG_MAX_BYTES} bytes: its earlier lines are in {brief.log_path().name}.1"
+            )
         brief.run(brief.live(), dry_run=args.dry_run)
         return
     scheduler = brief_schedule.live(server_command()[:-1])  # this installation's launcher, without `serve`

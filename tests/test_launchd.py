@@ -8,6 +8,8 @@ triggers have a state of their own, and the job's is the one at the top.
 
 from __future__ import annotations
 
+import io
+
 import pytest
 from launchd_world import FakeLaunchd, running
 
@@ -161,3 +163,43 @@ def test_unloading_a_job_that_is_not_loaded_asks_nothing_more(tmp_path):
     make_job(tmp_path, fake, pauses).unload()
 
     assert fake.verbs() == [] and pauses == []
+
+
+# --- keeping a launchd log from growing for ever -----------------------------------------------------------------------------
+
+
+def test_a_log_over_the_cap_is_copied_aside_and_emptied_in_place_so_that_the_writer_goes_on(tmp_path, monkeypatch):
+    # launchd holds the log open (append) and the process writes to that very file: renaming it would send every later line to the
+    # renamed copy. Emptied in place, the next line starts at the start of the file (measured on macOS 27.0.1: no hole).
+    log = tmp_path / "telegram.log"
+    out = log.open("a", encoding="utf-8", buffering=1)
+    monkeypatch.setattr("sys.stdout", out)
+    out.write("x" * 300 + "\n")
+
+    assert launchd.rotate_log(log, max_bytes=100) is True
+
+    assert (tmp_path / "telegram.log.1").read_text() == "x" * 300 + "\n" and log.read_text() == ""
+    out.write("after\n")
+    assert log.read_bytes() == b"after\n"  # no hole of NULs where the old lines were
+    out.write("y" * 300 + "\n")
+    assert launchd.rotate_log(log, max_bytes=100) is True
+    assert (tmp_path / "telegram.log.1").read_text() == "after\n" + "y" * 300 + "\n"  # one copy is kept: the last
+    out.close()
+
+
+def test_nothing_is_rotated_that_this_process_is_not_writing_or_that_is_small(tmp_path, monkeypatch):
+    log = tmp_path / "brief.log"
+    log.write_text("z" * 500)
+
+    monkeypatch.setattr("sys.stdout", io.StringIO())  # no file descriptor: pytest, a pipe, a terminal that is not the log
+    assert launchd.rotate_log(log, max_bytes=100) is False
+    elsewhere = (tmp_path / "elsewhere").open("a")
+    monkeypatch.setattr("sys.stdout", elsewhere)  # a terminal or another file: the log is not this process's to empty
+    assert launchd.rotate_log(log, max_bytes=100) is False
+    elsewhere.close()
+    mine = log.open("a")
+    monkeypatch.setattr("sys.stdout", mine)
+    assert launchd.rotate_log(log, max_bytes=1000) is False  # under the cap
+    mine.close()
+
+    assert log.read_text() == "z" * 500 and not (tmp_path / "brief.log.1").exists()

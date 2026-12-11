@@ -424,3 +424,15 @@ def test_the_token_check_sees_what_the_job_will_see_the_keychain_and_not_the_ins
 
     keychain.update(returncode=0, stdout=shell_token + "\n")  # stored there: the job can read it
     scheduler.check_token()
+
+
+def test_only_the_part_of_the_log_written_since_the_start_is_read(tmp_path, monkeypatch):
+    # Install polls twice a second for up to 20 s: reading the whole log each time grows with the log.
+    log = tmp_path / "telegram.log"
+    log.write_bytes(b"old lines\n" * 1000 + b"this start\n")
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(AssertionError("the whole log was read")))
+
+    assert bot_schedule._since(log, 10_000) == "this start\n"
+    assert bot_schedule._since(log, log.stat().st_size) == ""
+    assert bot_schedule._since(log, 10**9).startswith("old lines")  # emptied since: all of it is new
+    assert bot_schedule._since(tmp_path / "missing.log", 0) == ""

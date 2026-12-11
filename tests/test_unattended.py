@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from agent_bridge import botlock, cli, remote, store, telegram
+from agent_bridge import botlock, cli, launchd, remote, store, telegram
 
 
 class Stream(io.StringIO):
@@ -115,3 +115,33 @@ def test_the_bot_says_when_it_starts_and_what_stopped_it(bot, monkeypatch, capsy
     stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d "
     assert any(re.fullmatch(stamp + rf"Starting the bot \(pid {os.getpid()}\)", line) for line in lines), lines
     assert any(re.fullmatch(stamp + r"Stopped by SIGTERM\.", line) for line in lines), lines
+
+
+def test_a_log_that_has_grown_is_moved_aside_when_the_bot_starts_under_launchd(bot, monkeypatch):
+    pair()
+    log = store.STATE / "telegram.log"
+    log.write_text("old line\n" * 50)
+    out = log.open("a", encoding="utf-8", buffering=1)  # what launchd gives the bot: its stdout is the log
+    monkeypatch.setattr("sys.stdout", out)
+    monkeypatch.setattr("sys.stdin", Stream(tty=False))
+    monkeypatch.setattr(launchd, "LOG_MAX_BYTES", 100)
+
+    run_bot()
+    out.close()
+
+    assert (store.STATE / "telegram.log.1").read_text() == "old line\n" * 50
+    first, second, *_ = log.read_text().splitlines()
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\S+ telegram\.log was over 100 bytes: its earlier lines are in telegram\.log\.1", first)
+    assert "Starting the bot" in second  # the new log begins with what happened here, at the start of the file
+
+
+def test_a_bot_started_by_hand_leaves_its_log_alone(bot, monkeypatch):
+    pair()
+    log = store.STATE / "telegram.log"
+    log.write_text("old line\n" * 50)
+    monkeypatch.setattr("sys.stdin", Stream(tty=True))
+    monkeypatch.setattr(launchd, "LOG_MAX_BYTES", 100)
+
+    run_bot()  # its stdout is pytest's capture, not the log
+
+    assert log.read_text() == "old line\n" * 50 and not (store.STATE / "telegram.log.1").exists()

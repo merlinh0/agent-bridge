@@ -171,3 +171,8 @@
 - `telegram install` checks the token the way the job will read it, from the Keychain only: it read `AGENT_BRIDGE_TELEGRAM_TOKEN` from
   the installing shell, which the plist (rightly) never carries, so a bot with its token only there passed the check, was installed,
   and failed to start every 30 s.
+- `telegram.log` and `brief.log` are capped when their job starts: over 1 MiB (unmeasured, about 10 000 stamped lines) the log is copied
+  to `<log>.1` (one copy is kept) and emptied in place, because launchd holds it open for appending and a rename would send every later
+  line to the renamed copy. It happens only when the job's stdout is that file, a log that cannot be copied is left whole, and nothing
+  caps it between two starts. `telegram install` now reads only the part of the log written since it began, not the whole file at
+  each of its polls.

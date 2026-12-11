@@ -205,12 +205,14 @@ def _size(n: int) -> str:
 
 
 def _since(log: Path, seen: int) -> str:
-    """What was written to the log after its first `seen` bytes (all of it, if it was emptied since)."""
+    """What was written to the log after its first `seen` bytes (all of it, if it was emptied since). Only that part is read."""
     try:
-        data = log.read_bytes()
+        with log.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(seen if seen <= size else 0)
+            return f.read().decode("utf-8", "replace")
     except OSError:
         return ""
-    return data[seen if seen <= len(data) else 0 :].decode("utf-8", "replace")
 
 
 def live(command: list[str]) -> Scheduler:

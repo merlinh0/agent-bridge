@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import plistlib
 import re
+import shutil
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -105,6 +106,31 @@ def log_when(log: Path) -> str:
     if not log.is_file():
         return "never written"
     return datetime.fromtimestamp(log.stat().st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+LOG_MAX_BYTES = 1024 * 1024  # a log this big when a job starts is moved aside: unmeasured (about 10 000 stamped lines)
+
+
+def rotate_log(log: Path, max_bytes: int | None = None) -> bool:
+    """Keep a launchd log from growing for ever: when this process writes to `log` (its stdout is that file, which launchd opened)
+    and the file is over `max_bytes` (LOG_MAX_BYTES), copy it to `<log>.1`, replacing the last copy, and empty it in place. In
+    place, because launchd holds the file open for appending: renaming it would send every later line to the renamed copy. True when
+    it rotated. A log that cannot be copied is left whole (nothing is emptied that was not saved) and never stops the job.
+    Meant for the start of a job: nothing else writes the file at that moment, and nothing caps it between two starts."""
+    try:
+        out, there = os.fstat(sys.stdout.fileno()), log.stat()
+    except (OSError, ValueError):  # no file descriptor (a test, a pipe closed), or no log yet
+        return False
+    if (out.st_dev, out.st_ino) != (there.st_dev, there.st_ino) or there.st_size <= (
+        LOG_MAX_BYTES if max_bytes is None else max_bytes
+    ):
+        return False
+    try:
+        shutil.copyfile(log, log.with_name(log.name + ".1"))
+        os.truncate(log, 0)
+    except OSError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
