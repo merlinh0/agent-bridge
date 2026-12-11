@@ -229,7 +229,7 @@ Sécurité :
 - **Les propositions de forge ne changent rien sans ton appui.** Le bot n'écrit une réponse que pour un élément qu'il t'a montré, tant que le fichier contient encore ce que tu as lu, et seulement pour le compte appairé ; la seule chose qu'il lance est `forge inbox apply <id>`, depuis ton dossier personnel. Les fichiers de forge sont lus comme une entrée non fiable : noms exacts, pas de liens, tailles bornées, chaque champ vérifié, caractères cachés montrés.
 - **Rien n'écoute sur le réseau.** Le bot fonctionne en long polling.
 - **Seul le compte appairé compte.** Les messages des autres comptes et des groupes sont ignorés. L'appairage se ferme après 5 codes faux.
-- **Un seul bot à la fois.** `--unpair` refuse de s'exécuter pendant qu'il tourne.
+- **Un seul bot à la fois.** Le bot en marche tient un verrou (`flock` sur `~/.agent-bridge/telegram.pid`, qui contient aussi son pid, pour que tu le lises) : un second refuse de démarrer tant qu'il le tient, et `--unpair` refuse de s'exécuter aussi. Le système lâche le verrou quelle que soit la fin du bot (Ctrl-C, `kill -9`, un plantage, une coupure de courant) : un pid resté dans le fichier ne peut jamais passer pour un bot en marche, ni empêcher le prochain démarrage.
 - **Le token reste secret.** Son format est vérifié avant usage, et il n'apparaît jamais dans les journaux ni dans les erreurs, y compris celles de l'envoi des photos.
 - **Les captures viennent du seul dossier de l'agent.** Le dossier et chaque fichier sont ouverts sans suivre les liens, puis vérifiés une fois ouverts ; les fichiers qui ne sont ni PNG ni JPEG sont ignorés.
 - `auto_approve` ne s'active toujours que depuis le terminal.

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bridge import cli, inbox, ledger, remote, store, telegram
+from agent_bridge import botlock, cli, inbox, ledger, remote, store, telegram
 from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
 
@@ -3626,7 +3626,7 @@ def test_a_termination_signal_ends_the_bot_through_its_finally_blocks_so_that_fo
     pid = int((agents.inbox / f"{rid}.pid").read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)  # forge is gone, with what it started
-    assert not (agents.inbox / f"{rid}.result").exists() and not (store.STATE / "telegram.pid").exists()
+    assert not (agents.inbox / f"{rid}.result").exists() and botlock.holder() is None  # the bot's lock went with it
     assert json.loads((store.STATE / "telegram.json").read_text())["applying"][rid]["action"] == "approve"  # for the next start
 
 

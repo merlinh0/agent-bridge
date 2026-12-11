@@ -139,3 +139,7 @@
   (and with one open window other than the first, `scan` read the closed one and saw no agent). `spawn_tab` now names the open
   window (the one that holds the session, else the first open one; none open is an error) and `scan` reads each window by its
   key. Inside a pane nothing changes.
+- One bot at a time is now a lock the running bot holds (`flock` on `telegram.pid`, `botlock.py`), not a pid checked with
+  `kill -0`: after a crash or a power cut the file kept a pid that some other live process could have taken by the next start
+  (likely at login), and the bot then refused to start, and `--unpair` to run, until someone deleted the file. The kernel drops
+  the lock however the bot ends, and the old check also depended on a `finally` that `kill -9` never runs.

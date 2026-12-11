@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.client
 import io
 import json
-import os
 import ssl
 import struct
 import urllib.error
@@ -188,16 +187,15 @@ def test_a_foreign_record_named_orchestrator_is_refused(state, fake_tern):
 
 
 def test_unpair_is_refused_while_the_bot_runs(state, capsys):
-    from agent_bridge import cli
+    from agent_bridge import botlock, cli
 
-    (store.STATE / "telegram.pid").write_text(str(os.getpid()))
     (store.STATE / "telegram.json").write_text('{"user_id": 1, "chat_id": 1, "offset": 0}')
 
-    with pytest.raises(SystemExit, match="the bot is running"):
+    with botlock.hold(), pytest.raises(SystemExit, match="the bot is running"):  # a bot is a process that holds the lock
         cli.main(["telegram", "--unpair"])
     assert (store.STATE / "telegram.json").exists()
 
-    (store.STATE / "telegram.pid").write_text("999999999")  # stale: that process is gone
+    (store.STATE / "telegram.pid").write_text("999999999")  # what a crash leaves: a pid, and nobody holds the lock
     cli.main(["telegram", "--unpair"])
     assert not (store.STATE / "telegram.json").exists()
 

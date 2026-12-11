@@ -259,33 +259,27 @@ def cmd_notify(args: argparse.Namespace) -> None:
 
 def cmd_telegram(args: argparse.Namespace) -> None:
     """Run the Telegram bot in the foreground: messages go to the orchestrator, agents report back."""
-    from . import remote, telegram
+    from . import botlock, remote, telegram
 
-    settings, lock = store.STATE / "telegram.json", store.STATE / "telegram.pid"
-    running = _live_pid(lock)
+    settings = store.STATE / "telegram.json"
     if args.unpair:
-        if running:
+        if (running := botlock.holder()) is not None:
             # The running bot keeps the paired account in memory and would write it back.
-            raise RuntimeError(f"the bot is running (pid {running}); stop it with Ctrl-C in its tab, then unpair")
+            raise RuntimeError(f"the bot is running ({running}); stop it with Ctrl-C in its tab, then unpair")
         settings.unlink(missing_ok=True)
         print("Unpaired. The next `agent-bridge telegram` prints a new pairing code.")
         return
-    if running:
-        raise RuntimeError(f"the bot is already running (pid {running}); Telegram allows one poller per bot")
-    store.ensure_dirs()
-    token = telegram.read_token(os.environ)
-    api = telegram.http_transport(token)
-    bot = api("getMe", {})
-    print(f"Telegram bot @{bot['username']} (https://t.me/{bot['username']})")
-    lock.write_text(str(os.getpid()), encoding="utf-8")
-    try:
-        backend = remote.live_backend(server_command(), telegram.http_download(token), telegram.http_upload(token))
-        with _ends_on_signals():
-            remote.Bridge(api, backend, settings, lambda line: print(line, flush=True)).run_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
-    finally:
-        lock.unlink(missing_ok=True)
+    with botlock.hold():  # before anything else: two bots starting together must not both get as far as polling
+        token = telegram.read_token(os.environ)
+        api = telegram.http_transport(token)
+        bot = api("getMe", {})
+        print(f"Telegram bot @{bot['username']} (https://t.me/{bot['username']})")
+        try:
+            backend = remote.live_backend(server_command(), telegram.http_download(token), telegram.http_upload(token))
+            with _ends_on_signals():
+                remote.Bridge(api, backend, settings, lambda line: print(line, flush=True)).run_forever()
+        except KeyboardInterrupt:
+            print("\nStopped.")
 
 
 @contextlib.contextmanager
@@ -360,18 +354,6 @@ def cmd_voice(args: argparse.Namespace) -> None:
     print(f"Downloading the speech models into {voice.model_path(voice.SPEECH).parent} (once, checked by SHA-256)...")
     voice.download_models(progress)
     print("Voice notes are ready. Send one to your bot; `agent-bridge voice test <file>` tries a local file.")
-
-
-def _live_pid(lock: Path) -> int | None:
-    """The pid recorded in `lock` if that process still runs."""
-    try:
-        pid = int(lock.read_text(encoding="utf-8"))
-        os.kill(pid, 0)
-    except (FileNotFoundError, ValueError, ProcessLookupError):
-        return None
-    except PermissionError:
-        pass  # alive, owned by someone else
-    return pid
 
 
 def main(argv: list[str] | None = None) -> None:

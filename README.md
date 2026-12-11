@@ -241,7 +241,7 @@ Security:
 - **forge's proposals change nothing without your tap.** The bot writes an answer only for an item it showed you, only while the file still holds what you read, and only for the paired account; the one thing it runs is `forge inbox apply <id>`, from your home directory. Forge's files are read as untrusted input: exact names, no links, bounded sizes, every field checked, hidden characters shown.
 - **Nothing listens on the network.** The bot uses long polling.
 - **Only the paired account counts.** Messages from any other account and from group chats are ignored. Pairing closes after 5 wrong codes.
-- **One bot at a time.** `--unpair` refuses to run while the bot is running.
+- **One bot at a time.** The running bot holds a lock (`flock` on `~/.agent-bridge/telegram.pid`, which also holds its pid, for you to read) and a second one refuses to start while it does; `--unpair` refuses to run too. The system drops the lock however the bot ends (Ctrl-C, `kill -9`, a crash, a power cut), so a pid left in the file can never be taken for a running bot, nor keep the next start from happening.
 - **The token stays secret.** Its format is checked before use, and it never appears in logs or errors, including those of photo uploads.
 - **Screenshots come from the agent's own directory only.** The directory and each file in it are opened without following links and checked once open; files that are not PNG or JPEG are ignored.
 - `auto_approve` keeps its terminal-only switch.
