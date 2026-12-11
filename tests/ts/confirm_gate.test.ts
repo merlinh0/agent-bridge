@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import confirmGate, { classify, createGate, judge } from "../../src/agent_bridge/confirm_gate.ts";
+import confirmGate, { classify, createGate, judge, judgeReadOnly } from "../../src/agent_bridge/confirm_gate.ts";
 import type { ToolEvent, ToolInfo } from "../../src/agent_bridge/confirm_gate.ts";
 
 type Env = Record<string, string | undefined>;
@@ -401,6 +401,34 @@ test("without its environment, a call that needs the user is blocked and nothing
 		assert.equal((await gateFor({ ...env, AGENT_BRIDGE_AGENT: agent }).toolCall(SEND))?.block, true, agent);
 	}
 	assert.equal(existsSync(dir), false);
+});
+
+test("a read-only run: MCP reads run, everything else is refused at once, and nobody is asked", async () => {
+	const { dir, env } = setup(); // the environment a desk agent has: a normal gate would write a request here
+	const gate = gateFor({ ...env, AGENT_BRIDGE_GATE_MODE: "read-only" });
+
+	for (const toolName of ["mcp__slack_read_channel", "mcp__slack_search_public_and_private", "mcp__linear_list_issues", "mcp__linear_whoami"]) {
+		assert.equal(await gate.toolCall({ toolName, input: {} }), undefined, toolName);
+	}
+	for (const toolName of ["mcp__slack_send_message", "mcp__linear_save_issue", "mcp__slack_get_file_upload_url", "mcp__x_get_or_insert_row"]) {
+		const reason = `${toolName} could send or change something, and this run only reads. Nothing was done.`;
+		assert.deepEqual(await gate.toolCall({ toolName, input: { text: "hi" } }), { block: true, reason }, toolName);
+	}
+	for (const [toolName, input] of [["read", { path: "notes.md" }], ["read", { path: "https://example.com" }], ["grep", { pattern: "x" }], ["glob", {}], ["web_search", { query: "x" }], ["report_issue", {}], ["bash", {}], ["edit", {}]] as const) {
+		const decision = await gate.toolCall({ toolName, input });
+		assert.deepEqual(decision, { block: true, reason: `${toolName} is not available in a read-only run. Nothing was done.` }, toolName);
+	}
+
+	assert.equal(existsSync(dir), false); // no request file, and no waiting: the calls above came back at once
+});
+
+test("a read-only run still believes omp's word that a tool writes, and a name it cannot read is refused", () => {
+	assert.equal(judgeReadOnly("mcp__linear_whoami", mcp("linear", "whoami", false)).kind, "block");
+	assert.equal(judgeReadOnly("mcp__linear_get_issue", mcp("linear", "get_issue", true)).kind, "allow");
+	assert.equal(judgeReadOnly("MCP__Slack_Read_Channel").kind, "allow");
+	for (const name of ["mcp__slack_frobnicate_channel", "mcp__", "mcp_slack_read_channel", ""]) {
+		assert.equal(judgeReadOnly(name).kind, "block", name);
+	}
 });
 
 test("a directory that cannot be written blocks the call", async () => {

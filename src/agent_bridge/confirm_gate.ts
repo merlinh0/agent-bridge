@@ -15,6 +15,8 @@
 // nothing into a desk agent's tab until it is there, so an agent whose gate failed to load never gets to work.
 // The environment agent-bridge starts omp with: AGENT_BRIDGE_AGENT (who asks), AGENT_BRIDGE_CONFIRM_DIR, and
 // AGENT_BRIDGE_CONFIRM_SECONDS (how long to wait for the user).
+// With AGENT_BRIDGE_GATE_MODE=read-only nobody is asked: the daily brief runs unattended (launchd), so a call runs only when it
+// is an MCP tool that reads, and every other call, built-in tools included, is refused at once, with no request file.
 // Node built-ins only, so it runs under omp and under `node --test`.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -220,6 +222,17 @@ export function judge(toolName: string, input: unknown, info?: ToolInfo): Judgem
 	return { kind: "block", reason: `${toolName} is not available to desk agents: ${why}. Nothing was done.` };
 }
 
+/**
+ * `judge` for a run that nobody can answer (AGENT_BRIDGE_GATE_MODE=read-only): the MCP tools `classify` calls reads run, and
+ * everything else is refused on the spot. A "confirm" never comes out of it, so the gate never asks and never writes a request.
+ */
+export function judgeReadOnly(toolName: string, info?: ToolInfo): Judgement {
+	const name = toolName.toLowerCase();
+	if (!name.startsWith("mcp__")) return { kind: "block", reason: `${toolName} is not available in a read-only run. Nothing was done.` };
+	if (classify(name, info) === "allow") return { kind: "allow" };
+	return { kind: "block", reason: `${toolName} could send or change something, and this run only reads. Nothing was done.` };
+}
+
 export type GateOptions = {
 	env?: Record<string, string | undefined>;
 	pollMs?: number;
@@ -276,7 +289,9 @@ export function createGate(options: GateOptions = {}): Gate {
 	async function toolCall(event: ToolEvent): Promise<Block | undefined> {
 		let judgement: Judgement;
 		try {
-			judgement = judge(event.toolName, event.input, info(event.toolName));
+			const metadata = info(event.toolName);
+			const readOnly = (options.env ?? process.env).AGENT_BRIDGE_GATE_MODE === "read-only"; // read at each call, like `settings`
+			judgement = readOnly ? judgeReadOnly(event.toolName, metadata) : judge(event.toolName, event.input, metadata);
 		} catch (error) {
 			return block(`Could not judge this call (${error instanceof Error ? error.message : String(error)}). Nothing was done.`);
 		}

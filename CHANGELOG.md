@@ -112,3 +112,5 @@
 - Telegram: a weekly digest in the main thread, once per ISO week (Monday from 09:00 Europe/Paris, or the first start that
   week): merged PRs, cost per merged PR against the week before, fix share, the three costliest agents, agents waiting
   on you. `pr_status` now also returns the pull request's `title` and `closed_at`.
+- `confirm_gate.ts` has a read-only mode (`AGENT_BRIDGE_GATE_MODE=read-only`) for runs nobody can answer: an MCP tool that reads
+  runs, every other call is refused at once, and no request file is ever written.
