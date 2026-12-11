@@ -99,6 +99,7 @@ def test_unpair_is_not_refused_for_a_pid_a_crash_left_that_another_process_has_t
 
 
 def test_the_bot_starts_over_a_stale_pid_and_is_refused_while_another_runs(state, monkeypatch):
+    (store.STATE / "telegram.json").write_text('{"user_id": 1, "chat_id": 1, "offset": 0}')  # paired: no terminal is needed
     lock_file().write_text(str(os.getppid()))
     started = []
 

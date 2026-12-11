@@ -143,3 +143,7 @@
   `kill -0`: after a crash or a power cut the file kept a pid that some other live process could have taken by the next start
   (likely at login), and the bot then refused to start, and `--unpair` to run, until someone deleted the file. The kernel drops
   the lock however the bot ends, and the old check also depended on a `finally` that `kill -9` never runs.
+- The bot started with no terminal (what launchd does): an unpaired bot refuses to start and says why (its pairing code would
+  only reach a log nobody reads, and pairing closes after 10 minutes), after taking the lock, so a second bot is still told that
+  one runs. When its output is a file or a pipe every line starts with the time (ISO 8601, UTC offset), and it logs `Starting the
+  bot (pid …)` and what stopped it (`Stopped by SIGTERM.`). On a terminal nothing changes but the first line.

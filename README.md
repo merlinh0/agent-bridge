@@ -183,6 +183,8 @@ Drive your agents from your phone. A Telegram bot sits in front of an **orchestr
    ```
    The first run prints a 6-digit pairing code. Open your bot in Telegram, press **Start**, and send the code within 10 minutes. From then on the bot obeys that account only. `agent-bridge telegram --unpair` forgets it.
 
+   Pairing needs a terminal, because the code is printed there: started with none attached (a launchd job, `nohup`), a bot that is not paired refuses to start and says why, instead of running for ten minutes and then ignoring everyone. When its output goes to a file or a pipe rather than a terminal, every line starts with the time (ISO 8601 with the UTC offset), and the bot logs when it starts (`Starting the bot (pid …)`) and what stopped it (`Stopped by SIGTERM.`).
+
 What you can do:
 
 - **Write anything.** In the main chat the text goes to the orchestrator, which proposes a plan, starts agents once you say go, and replies there. A 👀 reaction on your message means it was delivered. The first message starts the orchestrator. Replies over 500 characters are cut: tap **More** for the rest.

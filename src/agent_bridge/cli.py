@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 from . import __version__, store
@@ -257,6 +258,25 @@ def cmd_notify(args: argparse.Namespace) -> None:
     print(f"Notifications on ({NOTIFY_HOOK}). omp sessions started from now on will notify you when they finish a turn.")
 
 
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _log(line: str) -> None:
+    """One line of the bot's output. A terminal shows it as it is. A file or a pipe (launchd's log) is read later: the line starts
+    with the time and its UTC offset."""
+    if sys.stdout.isatty():
+        print(line, flush=True)
+    else:
+        text = line.lstrip("\n")
+        print(f"{_now().isoformat(timespec='seconds')} {text}", flush=True)
+
+
+def _why_stopped(code: object) -> str:
+    signum = code - 128 if isinstance(code, int) else 0
+    return f"Stopped by {signal.Signals(signum).name}." if signum in STOP_SIGNALS else f"Stopped (exit {code})."
+
+
 def cmd_telegram(args: argparse.Namespace) -> None:
     """Run the Telegram bot in the foreground: messages go to the orchestrator, agents report back."""
     from . import botlock, remote, telegram
@@ -269,17 +289,27 @@ def cmd_telegram(args: argparse.Namespace) -> None:
         settings.unlink(missing_ok=True)
         print("Unpaired. The next `agent-bridge telegram` prints a new pairing code.")
         return
+    _log(f"Starting the bot (pid {os.getpid()})")  # in a log, the line an error follows says when it happened
     with botlock.hold():  # before anything else: two bots starting together must not both get as far as polling
+        if remote.Settings.load(settings).user_id is None and not sys.stdin.isatty():
+            raise RuntimeError(
+                "the bot is not paired yet, and no terminal is attached to show its pairing code (it would go to a log nobody reads, "
+                "and pairing closes after 10 minutes): run `agent-bridge telegram` in a terminal, send the code it prints to your bot, "
+                "stop it with Ctrl-C, then start it again"
+            )
         token = telegram.read_token(os.environ)
         api = telegram.http_transport(token)
         bot = api("getMe", {})
-        print(f"Telegram bot @{bot['username']} (https://t.me/{bot['username']})")
+        _log(f"Telegram bot @{bot['username']} (https://t.me/{bot['username']})")
         try:
             backend = remote.live_backend(server_command(), telegram.http_download(token), telegram.http_upload(token))
             with _ends_on_signals():
-                remote.Bridge(api, backend, settings, lambda line: print(line, flush=True)).run_forever()
+                remote.Bridge(api, backend, settings, _log).run_forever()
         except KeyboardInterrupt:
-            print("\nStopped.")
+            _log("\nStopped.")
+        except SystemExit as e:  # a stop signal: _ends_on_signals turned it into one
+            _log(_why_stopped(e.code))
+            raise
 
 
 @contextlib.contextmanager

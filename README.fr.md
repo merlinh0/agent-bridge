@@ -171,6 +171,8 @@ Pilote tes agents depuis ton téléphone. Un bot Telegram sert d'entrée à un *
    ```
    Au premier lancement, un code de 6 chiffres s'affiche. Ouvre ton bot dans Telegram, appuie sur **Démarrer** et envoie le code dans les 10 minutes. Ensuite, le bot n'obéit qu'à ce compte. `agent-bridge telegram --unpair` l'oublie.
 
+   L'appairage demande un terminal, puisque le code s'y affiche : lancé sans terminal (une tâche launchd, `nohup`), un bot qui n'est pas appairé refuse de démarrer et dit pourquoi, au lieu de tourner dix minutes puis d'ignorer tout le monde. Quand sa sortie va dans un fichier ou un tube plutôt que dans un terminal, chaque ligne commence par l'heure (ISO 8601 avec le décalage UTC), et le bot note quand il démarre (`Starting the bot (pid …)`) et ce qui l'a arrêté (`Stopped by SIGTERM.`).
+
 Ce que tu peux faire :
 
 - **Écrire n'importe quoi.** Dans la conversation principale, le texte part à l'orchestrateur. Il propose un plan, lance les agents quand tu dis go, et te répond là. Une réaction 👀 sur ton message signifie qu'il a été transmis. Ton premier message démarre l'orchestrateur. Une réponse de plus de 500 caractères est coupée : appuie sur **More** pour la suite.
