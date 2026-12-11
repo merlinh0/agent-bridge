@@ -43,6 +43,7 @@ MAX_FILE = (
 APPLY_SECONDS = 600  # forge's contract: what `forge inbox apply` may take
 DRAIN_SECONDS = 5  # how long the output of a stopped `forge inbox apply` is still collected: unmeasured
 CANCEL_POLL_SECONDS = 0.25  # how often a running forge is checked for a request to stop it (unmeasured)
+PGREP_SECONDS = 5  # how long pgrep may take to read the process table: it takes milliseconds, so this is a hang (unmeasured)
 
 
 class ItemError(ValueError):
@@ -157,6 +158,21 @@ def find_forge() -> str | None:
     for a bot started with a short PATH."""
     candidates = [os.environ.get("AGENT_BRIDGE_FORGE"), shutil.which("forge"), Path.home() / ".local/bin/forge"]
     return next((str(c) for c in candidates if c and os.access(c, os.X_OK)), None)
+
+
+def running(rid: str) -> bool | None:
+    """Whether a `forge inbox apply <rid>` is running on this machine, whoever started it. None: that cannot be told.
+
+    A bot that is killed outright leaves the forge it started running (its own session), and nothing else knows it is there:
+    it is found by its command line, which a pid kept in the state could not do after the pid went to another process.
+    """
+    if not ID.fullmatch(rid):  # the id becomes part of a pattern: only an item id goes in
+        raise ValueError(f"{rid!r} is not an item id")
+    try:
+        found = subprocess.run(["pgrep", "-f", f"inbox apply {rid}"], capture_output=True, check=False, timeout=PGREP_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):  # no pgrep, or it hangs
+        return None
+    return {0: True, 1: False}.get(found.returncode)  # 2 and 3 (a bad call, an internal error) say nothing
 
 
 def apply(

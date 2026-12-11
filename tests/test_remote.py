@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import itertools
 import json
 import os
 import re
+import signal
 import struct
 import threading
 import time
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bridge import inbox, remote
+from agent_bridge import cli, inbox, remote, store, telegram
 from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
 
@@ -40,7 +42,8 @@ case ${FAKE_FORGE_MODE:-ok} in
   soft) result false "nothing was changed: the profile moved" ;;
   odd) result true "added"; exit 1 ;;
   hang) sleep 30 & sleep 30 ;;
-  gate) echo $$ > "$dir/$id.pid"; while [ ! -e "$dir/gate" ]; do sleep 0.05; done; result true "added after the gate" ;;
+  gate) echo $$ > "$dir/$id.pid"; n=0; while [ ! -e "$dir/gate" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done
+        result true "added after the gate" ;;
   long) result true "$(head -c 400 /dev/zero | tr '\\0' x)" ;;
   longfail) result false "$(head -c 400 /dev/zero | tr '\\0' x)"; echo "forge: error: $(head -c 600 /dev/zero | tr '\\0' y)" >&2; exit 1 ;;
 esac
@@ -164,6 +167,7 @@ class FakeAgents:
         self.home = shots.parent / "home"  # where the bot runs `forge inbox apply`
         self.forge_mode = "ok"  # what the fake forge does (FAKE_FORGE)
         self.apply_timeout = 5.0  # seconds the bot waits for `forge inbox apply`
+        self.running = inbox.running  # whether forge still applies an item: the real look at the process table, unless told
         self.applied: list[str] = []  # the ids `forge inbox apply` was run for
         self.item_ids = itertools.count(0xAB00000000000001)
         self.request_ids = itertools.count(0xAB000001)
@@ -184,6 +188,7 @@ class FakeAgents:
             confirm_dir=lambda: self.confirm,
             inbox_dir=lambda: self.inbox,
             forge_apply=self._forge_apply,
+            forge_running=lambda rid: self.running(rid),
             download=lambda path: self.downloaded.append(path) or b"OggS-audio",
             upload=self._upload,
             transcribe=self._transcribe,
@@ -233,6 +238,10 @@ class FakeAgents:
         env = {**os.environ, "FAKE_FORGE_INBOX": str(self.inbox), "FAKE_FORGE_MODE": self.forge_mode}
         self.applied.append(rid)
         return inbox.apply(rid, forge=str(script), cwd=self.home, env=env, timeout=self.apply_timeout, cancel=cancel)
+
+    def kill_forge(self, rid: str) -> None:
+        """Stop the fake forge (gate mode) the way a crash would: its whole process group, and no result left behind."""
+        os.killpg(int((self.inbox / f"{rid}.pid").read_text()), signal.SIGKILL)
 
     def _ship(self, name: str) -> str:
         if self.ship_error:
@@ -1723,6 +1732,14 @@ def tap(
     """The user presses a button of the bot's latest message (or of `message_id`, as it read when the button was drawn).
 
     forge applies an answer off the poll loop: unless `settled` is False, the test waits for it and lets the bot notice it ended."""
+    receive(b, api, tap_update(api, data, message_id, text, sender, update_id))
+    if settled:
+        settle(b)
+
+
+def tap_update(
+    api: FakeApi, data: str, message_id: int | None = None, text: str | None = None, sender: int = ME, update_id: int = 900
+) -> dict:
     message_id = message_id or api.last_message()
     update = callback_update(update_id, data, message_id=message_id)
     update["callback_query"]["message"]["text"] = api.messages[message_id] if text is None else text
@@ -1731,9 +1748,7 @@ def tap(
     if message_id in api.entities:
         update["callback_query"]["message"]["entities"] = api.entities[message_id]
     update["callback_query"]["from"] = {"id": sender}
-    receive(b, api, update)
-    if settled:
-        settle(b)
+    return update
 
 
 def settle(b: Bridge) -> None:
@@ -3518,6 +3533,165 @@ def test_a_result_nested_too_deep_is_not_a_result_and_neither_a_start_nor_a_tap_
     assert agents.applied == []
 
 
+def forge_started(agents: FakeAgents, rid: str) -> int:
+    """Wait until the fake forge (gate mode) runs: its pid."""
+    pidfile = agents.inbox / f"{rid}.pid"
+    for _ in range(300):
+        if pidfile.exists() and pidfile.read_text().strip():
+            return int(pidfile.read_text())
+        time.sleep(0.05)
+    pytest.fail("forge did not start")
+
+
+def forge_ended(agents: FakeAgents, rid: str) -> None:
+    for _ in range(300):
+        if agents.running(rid) is False:
+            return
+        time.sleep(0.05)
+    pytest.fail("forge did not end")
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_termination_signal_ends_the_bot_through_its_finally_blocks_so_that_forge_stops_with_it(
+    state, api, agents, monkeypatch, signum
+):
+    agents.forge_mode = "gate"
+    rid = agents.leave()
+    (store.STATE / "telegram.json").write_text(json.dumps({"user_id": ME, "chat_id": ME, "offset": 0}))
+    deadline = time.monotonic() + 30
+
+    class Phone(FakeApi):
+        """Telegram, as the bot polls it: the user taps Approve once the item is up, then the signal comes while forge runs."""
+
+        tapped = False
+
+        def __call__(self, method: str, params: dict) -> object:
+            if method == "getMe":
+                return {"username": "test_bot"}
+            if method != "getUpdates":
+                return super().__call__(method, params)
+            assert time.monotonic() < deadline, "the scenario did not get to forge"
+            if not self.tapped and self.markups:
+                self.tapped = True
+                return [tap_update(self, f"approve:{rid}", update_id=1)]
+            if (agents.inbox / f"{rid}.pid").exists():
+                os.kill(os.getpid(), signum)
+                time.sleep(0.5)  # the signal is handled here when the bot asked for it...
+                raise KeyboardInterrupt  # ...and when it did not, the loop is ended some other way
+            time.sleep(0.05)
+            return []
+
+    phone = Phone()
+    caught: list[int] = []  # a signal the bot did not ask for would end this process: a sentinel takes its place
+    before = {s: signal.signal(s, lambda number, frame: caught.append(number)) for s in (signal.SIGTERM, signal.SIGHUP)}
+    monkeypatch.setattr(telegram, "read_token", lambda env: "token")
+    monkeypatch.setattr(telegram, "http_transport", lambda token: phone)
+    monkeypatch.setattr(telegram, "http_download", lambda token: lambda path: b"")
+    monkeypatch.setattr(telegram, "http_upload", lambda token: lambda method, params, files: None)
+    monkeypatch.setattr(remote, "live_backend", lambda command, download, upload: agents.backend())
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            cli.cmd_telegram(argparse.Namespace(unpair=False))
+        assert signal.getsignal(signum) is not signal.SIG_DFL and caught == []  # the signal is not left for the next test
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
+
+    assert stopped.value.code == 128 + signum
+    pid = int((agents.inbox / f"{rid}.pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)  # forge is gone, with what it started
+    assert not (agents.inbox / f"{rid}.result").exists() and not (store.STATE / "telegram.pid").exists()
+    assert json.loads((store.STATE / "telegram.json").read_text())["applying"][rid]["action"] == "approve"  # for the next start
+
+
+def test_a_signal_ignored_at_start_stays_ignored_and_a_second_signal_ends_the_process_at_once():
+    before = {number: signal.getsignal(number) for number in cli.STOP_SIGNALS}
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what `nohup` does: the user asked for the bot to outlive its terminal
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with cli._ends_on_signals():
+            assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+            stop = signal.getsignal(signal.SIGTERM)
+            assert callable(stop)
+            with pytest.raises(SystemExit) as stopped:
+                stop(signal.SIGTERM, None)  # the first signal: the bot ends through its finally blocks
+            assert stopped.value.code == 128 + signal.SIGTERM
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL  # the second one would end the process
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
+def test_a_forge_that_outlived_a_killed_bot_is_waited_for_and_never_started_a_second_time(api, agents, settings):
+    agents.forge_mode = "gate"
+    killed = forge_bridge(api, agents, settings)  # this bot is killed here: nothing runs it again, and its forge goes on
+    rid, posted, text = posted_item(killed, api, agents)
+    tap(killed, api, f"approve:{rid}", settled=False)
+    forge_started(agents, rid)
+    log: list[str] = []
+
+    again = bridge(api, agents, settings, log)
+
+    assert api.messages[posted] == f"{text}\n\n⏳ applying…" and posted not in api.markups
+    assert log == [f"forge is still applying {rid} from before the bot was stopped: waiting for it to end."]
+    again.tick()
+    again.tick()
+    again.poll()
+    assert len(log) == 1  # said once
+    assert [p["timeout"] for m, p in api.calls if m == "getUpdates"][-1] == remote.APPLYING_POLL_SECONDS
+
+    tap(again, api, f"approve:{rid}", posted, update_id=next(fresh_update))  # a button of the old message
+    assert api.sent()[-1] == "⚠ forge is still applying this item: its message shows how that ends."
+    assert agents.applied == [rid]  # forge was run once, by the bot that was killed
+
+    (agents.inbox / "gate").write_text("")  # forge ends and leaves its result
+    forge_ended(agents, rid)
+    again.tick()
+
+    assert api.messages[posted] == f"{text}\n\n✅ added after the gate" and posted not in api.markups
+    assert json.loads(settings.read_text())["applying"] == {} and agents.applied == [rid]
+    again.poll()  # nothing is being applied any more
+    assert [p["timeout"] for m, p in api.calls if m == "getUpdates"][-1] == remote.POLL_SECONDS
+
+
+def test_a_forge_that_outlived_a_killed_bot_and_was_stopped_without_a_result_gives_the_buttons_back(api, agents, settings):
+    agents.forge_mode = "gate"
+    killed = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(killed, api, agents)
+    tap(killed, api, f"approve:{rid}", settled=False)
+    forge_started(agents, rid)
+    again = bridge(api, agents, settings)
+    assert api.messages[posted].endswith("⏳ applying…")
+
+    agents.kill_forge(rid)
+    forge_ended(agents, rid)
+    agents.forge_mode = "ok"
+    again.tick()
+
+    assert api.messages[posted] == text and posted in api.markups
+    assert api.sent()[-1] == "⚠ the bot was stopped while forge was applying it. Your answer is kept: tap Approve again to retry."
+    assert json.loads(settings.read_text())["applying"] == {}
+    tap(again, api, f"approve:{rid}", posted, update_id=next(fresh_update))
+    assert agents.applied == [rid, rid] and api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+
+
+def test_when_it_cannot_be_told_whether_forge_still_runs_the_buttons_come_back_and_it_is_logged(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    (agents.inbox / f"{rid}.answer").write_text("approve")
+    record = {"action": "approve", "message_id": posted, "text": text, "entities": api.entities[posted]}
+    settings.write_text(json.dumps({**json.loads(settings.read_text()), "applying": {rid: record}}))
+    agents.running = lambda rid: None  # no pgrep, or it did not answer
+    log: list[str] = []
+
+    bridge(api, agents, settings, log)
+
+    assert api.messages[posted] == text and posted in api.markups
+    assert log == [f"Could not tell whether forge is still applying {rid} (is pgrep installed?): treating the apply as stopped."]
+
+
 def test_the_live_backend_looks_in_forges_state_directory_and_runs_forge_from_the_home_directory(tmp_path, monkeypatch):
     home, state, bin_dir = tmp_path / "home", tmp_path / "xdg", tmp_path / "bin"
     inbox_dir = state / "forge" / "inbox"
@@ -3540,6 +3714,7 @@ def test_the_live_backend_looks_in_forges_state_directory_and_runs_forge_from_th
 
     assert backend.inbox_dir() == inbox_dir
     assert backend.forge_apply(rid, threading.Event()) == (0, "")
+    assert backend.forge_running(rid) is False  # nothing runs for it now (the real look at the process table)
     assert Path((inbox_dir / f"{rid}.cwd").read_text().strip()).resolve() == home.resolve()
 
 

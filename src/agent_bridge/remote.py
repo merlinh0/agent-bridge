@@ -156,6 +156,7 @@ class Backend:
     inbox_dir: Callable[[], Path]  # forge's inbox: where its items are and where the answers go
     # `forge inbox apply <id>`, run in a thread and stopped when the event is set: (exit code, last stderr line); RuntimeError
     forge_apply: Callable[[str, threading.Event], tuple[int, str]]
+    forge_running: Callable[[str], bool | None]  # whether a `forge inbox apply <id>` runs on this machine; None: cannot be told
     download: Callable[[str], bytes]  # a Telegram file path → its bytes
     upload: Uploader  # sendPhoto / sendMediaGroup with their files, as multipart
     transcribe: Callable[[bytes], str]  # a voice note → text; raises RuntimeError naming what is missing
@@ -186,6 +187,7 @@ def live_backend(server_command: list[str], download: Callable[[str], bytes], up
         confirm_dir=lambda: store.CONFIRM,
         inbox_dir=lambda: inbox.directory(os.environ, Path.home()),
         forge_apply=lambda rid, cancel: inbox.apply(rid, cancel=cancel),
+        forge_running=inbox.running,
         download=download,
         upload=upload,
         transcribe=transcribe,
@@ -349,6 +351,7 @@ class Bridge:
         self.auto_failed: dict[str, str] = {}  # agent name → why Auto could not hand it something over: said once per reason
         self.inbox_failed: str | None = None  # why forge's inbox could not be read: logged once
         self.inbox_bad: dict[str, str] = {}  # item id → why it cannot be shown: said once per reason
+        self.orphans: set[str] = set()  # item ids whose forge outlived the bot that started it, said once
         self.applying: dict[str, Run] = {}  # forge answers that a thread of this process is applying: item id → it
         self.finished: queue.SimpleQueue[tuple[str, int | None, str, str]] = queue.SimpleQueue()  # (id, exit code, stderr, error)
 
@@ -375,7 +378,7 @@ class Bridge:
             self.seen[status["name"]] = status["state"]
             if status.get("warning"):
                 self.warned.add(status["name"])
-        self._recover_applies()
+        self._settle_orphans()
 
     def run_forever(self) -> None:
         self.start()
@@ -401,7 +404,7 @@ class Bridge:
 
     def poll(self, timeout: int | None = None) -> None:
         if timeout is None:
-            timeout = APPLYING_POLL_SECONDS if self.applying else POLL_SECONDS
+            timeout = APPLYING_POLL_SECONDS if self.applying or self.settings.applying else POLL_SECONDS
         updates = self.api(
             "getUpdates", {"offset": self.settings.offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]}
         )
@@ -566,6 +569,7 @@ class Bridge:
         asking = self._ask_confirmations()  # an agent that waits for the user's answer is not stuck
         self._report_outcomes()
         self._finish_applies()
+        self._settle_orphans()
         self._post_inbox()
         shipped: dict[str, float] = {}  # the agents that were asked to ship
         for status in statuses:
@@ -1312,7 +1316,7 @@ class Bridge:
     def _settle_inbox(self, action: str, rid: str, directory: Path) -> tuple[str, bool] | None:
         """What to say on the tapped message, and whether its buttons stay (the answer is kept but not applied). None: the
         answer is recorded and forge is to apply it."""
-        if rid in self.applying:  # a button of an older copy of the item: one forge runs per item
+        if rid in self.applying or rid in self.settings.applying:  # a button of an older copy: one forge runs per item
             return "⚠ forge is still applying this item: its message shows how that ends.", True
         earlier, done = inbox.read_answer(directory, rid), inbox.read_result(directory, rid)
         if done is not None:  # applied already: a second tap, or the edit after the first one did not reach the phone
@@ -1410,13 +1414,27 @@ class Bridge:
                 self.settings.applying[rid] = record
             raise
 
-    def _recover_applies(self) -> None:
-        """A bot that was stopped while forge applied an answer says, when it starts again, how that ended: forge's result if it
-        left one, else that the apply was stopped and the answer is kept (the buttons come back)."""
+    def _settle_orphans(self) -> None:
+        """Settle what the saved records say is being applied and no thread of this process runs: the bot was stopped meanwhile.
+
+        A forge that still runs (the bot was killed, forge was not) is left to finish, and its message keeps "⏳ applying…":
+        a second apply must not start next to it. Once it has ended, its result is shown, or, when it left none, that the apply
+        was stopped and the answer is kept (the buttons come back).
+        """
         directory = self.backend.inbox_dir()
         for rid, pending in list(self.settings.applying.items()):
-            if rid in self.applying:  # started by this process: its thread says how it ended
+            if rid in self.applying:  # a thread of this process runs it: that thread says how it ended
                 continue
+            alive = self.backend.forge_running(rid)  # asked before the result is read: forge writes its result, then ends
+            if alive:
+                if rid not in self.orphans:
+                    self.orphans.add(rid)
+                    self.log(f"forge is still applying {rid} from before the bot was stopped: waiting for it to end.")
+                continue
+            if alive is None:
+                self.log(
+                    f"Could not tell whether forge is still applying {rid} (is pgrep installed?): treating the apply as stopped."
+                )
             try:
                 found = inbox.read_result(directory, rid)
             except (inbox.ItemError, OSError) as e:  # a result that cannot be read is no result: the apply counts as stopped
@@ -1426,9 +1444,10 @@ class Bridge:
                 )
             error = "" if found is not None else "the bot was stopped while forge was applying it"
             self._settle_apply(rid, pending["action"], pending, None, "", error)
+            self.orphans.discard(rid)
 
     def _stop_applies(self) -> None:
-        """The bot is stopping: forge is stopped with it. What it was applying is said at the next start (`_recover_applies`)."""
+        """The bot is stopping: forge is stopped with it. What it was applying is said at the next start (`_settle_orphans`)."""
         for run in self.applying.values():
             run.cancel.set()
         for run in self.applying.values():

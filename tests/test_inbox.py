@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import threading
 import time
@@ -296,6 +297,41 @@ def test_apply_stops_forge_and_what_it_started_when_told_to(tmp_path):
         time.sleep(0.1)
     else:
         pytest.fail("the child of forge is still running")
+
+
+def test_running_finds_an_apply_by_its_command_line_whoever_started_it(tmp_path):
+    rid = secrets.token_hex(8)  # nobody else's: the process table is the whole machine's
+    gate = tmp_path / "gate"
+    forge = script(tmp_path, f'while [ ! -e "{gate}" ]; do sleep 0.05; done')
+    started = subprocess.Popen([forge, "inbox", "apply", rid], start_new_session=True)  # as the bot starts it, or a user does
+    try:
+        for _ in range(100):  # the process exists once Popen returns, but give the table a moment
+            if inbox.running(rid):
+                break
+            time.sleep(0.05)
+        assert inbox.running(rid) is True
+        assert inbox.running(secrets.token_hex(8)) is False  # another item's apply is not this one
+    finally:
+        gate.write_text("")
+        started.wait(15)
+    assert inbox.running(rid) is False
+
+
+def test_running_cannot_tell_without_pgrep_or_when_it_fails_or_hangs_and_takes_nothing_but_an_item_id(tmp_path, monkeypatch):
+    rid = secrets.token_hex(8)
+    monkeypatch.setenv("PATH", str(tmp_path))  # no pgrep in it
+    assert inbox.running(rid) is None
+
+    monkeypatch.setattr(inbox, "PGREP_SECONDS", 0.3)
+    pgrep = tmp_path / "pgrep"
+    for body in ("exit 3", "exit 2", "exec /bin/sleep 5"):  # an internal error, a bad call, and no answer in time
+        pgrep.write_text(f"#!/bin/sh\n{body}\n")
+        pgrep.chmod(0o755)
+        assert inbox.running(rid) is None, body
+
+    for bad in ("", "ab", "AB00000000000001", ".*", "ab00000000000001 -x", "ab0000000000000g"):
+        with pytest.raises(ValueError, match="not an item id"):
+            inbox.running(bad)
 
 
 def test_apply_stops_forge_when_the_bot_itself_is_interrupted(tmp_path, monkeypatch):

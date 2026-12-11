@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.resources
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from . import __version__, store
@@ -18,6 +21,7 @@ SERVER_NAME = "agent-bridge"
 OMP_HOOKS = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".omp/agent") / "hooks/post"
 NOTIFY_HOOK = OMP_HOOKS / "agent-bridge-notify.ts"
 REPOSITORY = "git+https://github.com/merlinh0/agent-bridge"
+STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
 
 
 def desktop_config_path() -> Path:
@@ -266,11 +270,40 @@ def cmd_telegram(args: argparse.Namespace) -> None:
     lock.write_text(str(os.getpid()), encoding="utf-8")
     try:
         backend = remote.live_backend(server_command(), telegram.http_download(token), telegram.http_upload(token))
-        remote.Bridge(api, backend, settings, lambda line: print(line, flush=True)).run_forever()
+        with _ends_on_signals():
+            remote.Bridge(api, backend, settings, lambda line: print(line, flush=True)).run_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
         lock.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _ends_on_signals() -> Iterator[None]:
+    """Let SIGTERM (kill, launchd, a shutdown) and SIGHUP (the terminal was closed) end the bot as Ctrl-C does: by raising in
+    the main thread, so that its `finally` blocks run and stop the forge applies it started. Left to their default action they
+    end the process on the spot, and forge (which has a session of its own) goes on with nobody to say how it ended.
+
+    A second signal while the bot cleans up gets the default action back, and ends the process at once. A signal that was
+    ignored at start (`nohup` does that to SIGHUP) stays ignored.
+    """
+    handled: list[int] = []
+
+    def stop(signum: int, _frame: object) -> None:
+        for number in handled:
+            signal.signal(number, signal.SIG_DFL)
+        raise SystemExit(128 + signum)
+
+    before = {}
+    for number in STOP_SIGNALS:
+        if signal.getsignal(number) is not signal.SIG_IGN:
+            before[number] = signal.signal(number, stop)
+            handled.append(number)
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def cmd_voice(args: argparse.Namespace) -> None:
