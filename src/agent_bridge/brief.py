@@ -29,7 +29,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import accounts, agents, models, remote, store, telegram
+from . import accounts, agents, models, proc, remote, store, telegram
 from . import brief_sources as sources
 from .brief_sources import SOURCES, Item, Read, SourceError, clean, parse_time
 
@@ -379,7 +379,7 @@ def render(lines: list[Line], reads: Mapping[str, Read], today: date, max_lines:
 class Context:
     """What a run touches, so that tests never reach gh, omp, Telegram or the clock."""
 
-    spawn: sources.Spawn
+    spawn: proc.Spawn
     now: Callable[[], datetime]
     api: Callable[[], telegram.Transport]  # the Telegram transport, made when something is sent: the token is read only then
     env: Mapping[str, str]
@@ -395,7 +395,7 @@ def live() -> Context:
         return telegram.http_transport(telegram.read_token(os.environ))
 
     return Context(
-        sources.spawn, lambda: datetime.now(timezone.utc), api, dict(os.environ), agents.GH, models.OMP, models.Models(),
+        proc.spawn, lambda: datetime.now(timezone.utc), api, dict(os.environ), agents.GH, models.OMP, models.Models(),
         accounts.token, print,
     )  # fmt: skip
 

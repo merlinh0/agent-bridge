@@ -10,8 +10,7 @@ from pathlib import Path
 import pytest
 from brief_world import write_prefs
 
-from agent_bridge import brief, brief_schedule, cli, store
-from agent_bridge import brief_sources as sources
+from agent_bridge import brief, brief_schedule, cli, launchd, proc, store
 
 UID = 501
 LABEL = "com.merlinh0.agent-bridge.brief"
@@ -27,24 +26,24 @@ class FakeLaunchd:
 
     def __call__(
         self, argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeout: float = 60, cwd: object = None
-    ) -> sources.Done:
+    ) -> proc.Done:
         assert argv[0] == "launchctl", argv
         self.calls.append(list(argv))
         verb, *rest = argv[1:]
         if verb == "print":
             label = rest[0].split("/", 2)[2]
             if label in self.loaded:
-                return sources.Done(0, self.loaded[label], "")
-            return sources.Done(113, "", "Could not find service")
+                return proc.Done(0, self.loaded[label], "")
+            return proc.Done(113, "", "Could not find service")
         if verb == "bootstrap":
             assert rest[0] == f"gui/{UID}" and Path(rest[1]).is_file()  # the plist is written before it is loaded
             label = Path(rest[1]).name.removesuffix(".plist")
             if label in self.loaded:
-                return sources.Done(5, "", "Bootstrap failed: 5: Input/output error")
+                return proc.Done(5, "", "Bootstrap failed: 5: Input/output error")
             self.loaded[label] = "\truns = 0\n\tlast exit code = (never exited)\n"
-            return sources.Done(0, "", "")
+            return proc.Done(0, "", "")
         assert verb == "bootout" and rest[0] == f"gui/{UID}/{LABEL}", argv
-        return sources.Done(0, "", "") if self.loaded.pop(LABEL, None) is not None else sources.Done(3, "", "No such process")
+        return proc.Done(0, "", "") if self.loaded.pop(LABEL, None) is not None else proc.Done(3, "", "No such process")
 
     def verbs(self) -> list[str]:
         return [f"{c[1]} {c[-1].rsplit('/', 1)[-1]}" for c in self.calls if c[1] != "print"]
@@ -159,9 +158,9 @@ def test_a_file_that_cannot_be_run_a_mac_in_another_zone_and_a_machine_without_l
 
     write_prefs()
     abroad = Mac(tmp_path / "h2", zone="America/New_York")
-    with pytest.raises(brief_schedule.ScheduleError, match="this Mac is set to America/New_York.*Europe/Paris"):
+    with pytest.raises(launchd.LaunchdError, match="this Mac is set to America/New_York.*Europe/Paris"):
         abroad.scheduler().install()
-    with pytest.raises(brief_schedule.ScheduleError, match="only macOS has launchd"):
+    with pytest.raises(launchd.LaunchdError, match="only macOS has launchd"):
         Mac(tmp_path / "h3", platform="linux").scheduler().install()
 
     unknown = Mac(tmp_path / "h4", zone=None)
@@ -278,13 +277,11 @@ def test_launchctl_failing_is_an_error_that_says_what_launchctl_said(mac):
 
     def refuse(argv, **kwargs):
         if argv[1] == "print":
-            return sources.Done(0, "x", "")
-        return sources.Done(5, "", "Boot-out failed: 5: Input/output error")
+            return proc.Done(0, "x", "")
+        return proc.Done(5, "", "Boot-out failed: 5: Input/output error")
 
     broken = brief_schedule.Scheduler(COMMAND, mac.agents, mac.home, {}, refuse, mac.machine, mac.lines.append)
-    with pytest.raises(
-        brief_schedule.ScheduleError, match=r"launchctl bootout .* failed \(5\): Boot-out failed: 5: Input/output error"
-    ):
+    with pytest.raises(launchd.LaunchdError, match=r"launchctl bootout .* failed \(5\): Boot-out failed: 5: Input/output error"):
         broken.install()
 
 

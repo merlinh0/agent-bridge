@@ -10,8 +10,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_bridge import brief, store
-from agent_bridge import brief_sources as sources
+from agent_bridge import brief, proc, store
 
 GH, OMP = "/fake/gh", "/fake/omp"
 NOW = datetime(2026, 12, 11, 7, 30, tzinfo=timezone.utc)  # 08:30 in Paris on a Friday
@@ -102,7 +101,7 @@ class World:
 
     def __call__(
         self, argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeout: float = 60, cwd: Path | str | None = None
-    ) -> sources.Done:
+    ) -> proc.Done:
         self.calls.append(tuple(argv))
         if argv[0] == GH:
             return self._gh(argv, env or {})
@@ -110,11 +109,11 @@ class World:
             return self._omp(argv, env or {}, cwd)
         raise AssertionError(f"unexpected command: {argv}")
 
-    def _gh(self, argv: Sequence[str], env: Mapping[str, str]) -> sources.Done:
+    def _gh(self, argv: Sequence[str], env: Mapping[str, str]) -> proc.Done:
         assert argv[1:3] == ["api", "graphql"], argv
         account = env["GH_TOKEN"].removeprefix("tok-")
         if account in self.gh_failures:
-            return sources.Done(1, "", self.gh_failures[account])
+            return proc.Done(1, "", self.gh_failures[account])
         fields: dict[str, list[str]] = {}
         for flag, value in zip(argv[3::2], argv[4::2]):
             assert flag == "-f", argv
@@ -126,16 +125,16 @@ class World:
             index = int(fields["after"][0].removeprefix("page")) if "after" in fields else 0
             more = index + 1 < len(pages)
             page = {"pageInfo": {"hasNextPage": more, "endCursor": f"page{index + 1}"}, "nodes": pages[index]}
-            return sources.Done(0, json.dumps({"data": {"search": page}}), "")
+            return proc.Done(0, json.dumps({"data": {"search": page}}), "")
         if self.nodes_failure:
-            return sources.Done(1, "", self.nodes_failure)
+            return proc.Done(1, "", self.nodes_failure)
         found = {node["id"]: node for pages in self.search.values() for page in pages for node in page}
         answers = [
             self.nodes[i] if i in self.nodes else found.get(i) for i in fields["ids[]"]
         ]  # what was found, unless told otherwise
-        return sources.Done(0, json.dumps({"data": {"nodes": answers}}), "")
+        return proc.Done(0, json.dumps({"data": {"nodes": answers}}), "")
 
-    def _omp(self, argv: Sequence[str], env: Mapping[str, str], cwd: Path | str | None) -> sources.Done:
+    def _omp(self, argv: Sequence[str], env: Mapping[str, str], cwd: Path | str | None) -> proc.Done:
         server = argv[argv.index("--only-mcp") + 1]
         overlay = Path(argv[argv.index("--config") + 1]).read_text(encoding="utf-8")  # the run's temporary directory goes away
         cwd_existed = cwd is not None and Path(cwd).is_dir()
@@ -162,7 +161,7 @@ class World:
             }
             entries.append({"type": "message", "id": f"e{n}", "message": message})
         (sessions / "session.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
-        return sources.Done(code, out, "" if code == 0 else "error: it went wrong")
+        return proc.Done(code, out, "" if code == 0 else "error: it went wrong")
 
     def omp_servers(self) -> list[str]:
         return [call["argv"][call["argv"].index("--only-mcp") + 1] for call in self.omp_calls]

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -18,9 +17,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import agents, remote, store, tern, transcripts, usage
+from . import agents, proc, remote, store, tern, transcripts, usage
 
-TIMED_OUT = 124  # the exit code `timeout(1)` uses; what `spawn` reports for a command that ran too long
 MAX_COST_EXIT = 3  # omp -p exits 3 when --max-cost stopped it
 GATE = Path(__file__).with_name("confirm_gate.ts")
 # Bounds, each measured once on 2026-12-11 with the user's real accounts (the first dry runs), not tuned since:
@@ -36,32 +34,6 @@ TITLE_MAX = 100  # characters of a title on a line of the brief: unmeasured, a p
 REASON_MAX = 90  # characters of what a failed call said, in the line that names it: unmeasured, a phone line
 STATUS_MAX = 60  # characters of a status before it is cut: unmeasured
 SOURCES = ("github", "slack", "linear", "agents")
-
-
-@dataclass(frozen=True)
-class Done:
-    code: int
-    out: str
-    err: str
-
-
-Spawn = Callable[..., Done]  # (argv, *, env, timeout, cwd) -> Done: gh, omp and launchctl, faked by the tests
-
-
-def spawn(
-    argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeout: float = 60, cwd: Path | str | None = None
-) -> Done:
-    """Run a command to its end without a shell, with nothing on stdin. A command that cannot start or runs too long is a Done."""
-    try:
-        p = subprocess.run(
-            list(argv), env=None if env is None else dict(env), cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-            encoding="utf-8", errors="replace", timeout=timeout, check=False,
-        )  # fmt: skip
-    except subprocess.TimeoutExpired:
-        return Done(TIMED_OUT, "", f"timed out after {timeout:.0f} s")
-    except OSError as e:
-        return Done(127, "", f"could not run {argv[0]}: {e.strerror or e}")
-    return Done(p.returncode, p.stdout, p.stderr)
 
 
 @dataclass(frozen=True)
@@ -113,7 +85,7 @@ def parse_time(value: object) -> datetime | None:
     return at.astimezone(timezone.utc) if at.tzinfo else None
 
 
-def _why(done: Done) -> str:
+def _why(done: proc.Done) -> str:
     """One line of what a command said when it failed: the line that says error if there is one, else the last one."""
     lines = [line.strip() for line in (done.err or done.out).splitlines() if line.strip()]
     line = next(
@@ -145,7 +117,7 @@ SEARCH = (
 NODES = "query($ids: [ID!]!) { nodes(ids: $ids) { ...pr } }" + _PR
 
 
-def _graphql(run: Spawn, gh: str, env: Mapping[str, str], query: str, fields: Sequence[tuple[str, str]]) -> dict:
+def _graphql(run: proc.Spawn, gh: str, env: Mapping[str, str], query: str, fields: Sequence[tuple[str, str]]) -> dict:
     argv = [gh, "api", "graphql", "-f", f"query={query}"] + [arg for key, value in fields for arg in ("-f", f"{key}={value}")]
     done = run(argv, env=env, timeout=GH_SECONDS)
     if done.code != 0:
@@ -216,7 +188,7 @@ def _https(url: object) -> str | None:
     return url if isinstance(url, str) and re.fullmatch(r"https://[^\s\x00-\x1f\x7f<>\"\\]{1,490}", url) else None
 
 
-def _search(run: Spawn, gh: str, env: Mapping[str, str], query: str) -> Iterable[dict]:
+def _search(run: proc.Spawn, gh: str, env: Mapping[str, str], query: str) -> Iterable[dict]:
     after: str | None = None
     for _ in range(MAX_PAGES):
         page = _graphql(run, gh, env, SEARCH, [("q", query), *([("after", after)] if after else [])])["search"]
@@ -228,7 +200,7 @@ def _search(run: Spawn, gh: str, env: Mapping[str, str], query: str) -> Iterable
 
 
 def read_github(
-    run: Spawn, gh: str | None, env: Mapping[str, str], logins: Sequence[str], token: Callable[[str, str], str]
+    run: proc.Spawn, gh: str | None, env: Mapping[str, str], logins: Sequence[str], token: Callable[[str, str], str]
 ) -> Read:
     """The user's open pull requests, those they are asked to review, and (in their status) those whose CI is red, as every
     account in `logins` sees them. An account that cannot be read is named in `failure`; the others are still read."""
@@ -250,7 +222,12 @@ def read_github(
 
 
 def recheck_github(
-    run: Spawn, gh: str, env: Mapping[str, str], logins: Sequence[str], items: Sequence[Item], token: Callable[[str, str], str]
+    run: proc.Spawn,
+    gh: str,
+    env: Mapping[str, str],
+    logins: Sequence[str],
+    items: Sequence[Item],
+    token: Callable[[str, str], str],
 ) -> tuple[dict[str, Item], set[str], dict[str, str]]:
     """Read `items` again, live: (those still open, as they are now; the ids that are not open any more; id → why one could not be
     read again). A pull request GitHub no longer shows to the account that saw it is in the last group, not the second."""
@@ -444,7 +421,7 @@ def mcp_calls(sessions: Path, server: str) -> Calls:
 
 
 def read_omp(
-    run: Spawn, omp: str | None, env: Mapping[str, str], *, source: str, server: str, prompt: str, model: str | None,
+    run: proc.Spawn, omp: str | None, env: Mapping[str, str], *, source: str, server: str, prompt: str, model: str | None,
     thinking: str | None, budget: float,
 ) -> Read:  # fmt: skip
     """Slack or Linear, read by one omp run in print mode that can only read: the items, what it spent, and `partial` when a

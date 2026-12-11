@@ -11,7 +11,7 @@ import pytest
 from brief_world import GH, LINEAR_URL, NOW, OMP, World, item, pr
 from conftest import say
 
-from agent_bridge import agents, server, store, tern
+from agent_bridge import agents, proc, server, store, tern
 from agent_bridge import brief_sources as sources
 
 LOGINS = ("merlin-naboo", "sashabriffaux-png", "merlinh0")
@@ -445,13 +445,11 @@ def test_the_calls_of_a_server_are_counted_by_how_they_ended(tmp_path):
 
 
 def test_spawn_returns_what_a_command_did_and_never_raises_for_one_that_did_not_run():
-    done = sources.spawn(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"])
-    assert done == sources.Done(3, "out\n", "err\n")
-    assert sources.spawn(["/bin/sh", "-c", "exec sleep 5"], timeout=0.2) == sources.Done(
-        sources.TIMED_OUT, "", "timed out after 0 s"
-    )
-    assert sources.spawn(["/nonexistent/program"]).code == 127
-    assert sources.spawn(["/bin/sh", "-c", "cat; echo end"]).out == "end\n"  # nothing waits on stdin
+    done = proc.spawn(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"])
+    assert done == proc.Done(3, "out\n", "err\n")
+    assert proc.spawn(["/bin/sh", "-c", "exec sleep 5"], timeout=0.2) == proc.Done(proc.TIMED_OUT, "", "timed out after 0 s")
+    assert proc.spawn(["/nonexistent/program"]).code == 127
+    assert proc.spawn(["/bin/sh", "-c", "cat; echo end"]).out == "end\n"  # nothing waits on stdin
 
 
 # --- the user's agents -------------------------------------------------------------------------------------------------
