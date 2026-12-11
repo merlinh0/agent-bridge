@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
 
@@ -477,6 +478,60 @@ def test_an_agent_that_was_never_shipped_is_not_credited_with_the_latest_pull_re
 
     [line] = ledger.load()
     assert (line["outcome"], line["pr_number"]) == ("abandoned", None)
+
+
+def test_an_adopted_session_whose_transcript_is_gone_can_still_be_forgotten(adopted, fake_tern, caplog):
+    agent, transcript = adopted
+    transcript.unlink()  # omp's own cleanup, a moved home directory: the ledger cannot read what the agent cost
+
+    with caplog.at_level(logging.WARNING, logger="agent_bridge"):
+        result = server.stop_agent(agent["name"])
+
+    assert (result["name"], result["forgotten"], result["tab"]) == (agent["name"], True, "left open")
+    assert result["ledger"].startswith("not written: ") and "s.jsonl" in result["ledger"]  # said to the caller, with the cause
+    assert store.all_tasks() == [] and ledger.load() == []  # forgotten: it does not wait for a transcript that will not come back
+    assert f"could not write {agent['name']}'s line" in caplog.text
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_a_ledger_that_cannot_be_written_stops_neither_the_stop_nor_the_cleanup_after_the_tab_is_closed(
+    state, repo, fake_tern, cleanup
+):
+    agent = start(repo, name="fix")
+    store.LEDGER.write_text("not json\n")  # ledger.load() refuses a file it cannot read whole: "fix or delete it"
+
+    result = server.stop_agent("fix", cleanup=cleanup, force=True)
+
+    assert result["tab"] == "closed" and fake_tern.closed == [agent["block"]]
+    assert result["ledger"].startswith("not written: ") and "ledger.jsonl:1" in result["ledger"]
+    assert store.LEDGER.read_text() == "not json\n"  # the broken file is left for the user, not overwritten
+    if cleanup:
+        assert (result["checkout"], result["branch"], result["forgotten"]) == ("removed", "deleted", True)
+        assert store.all_tasks() == [] and not Path(agent["cwd"]).exists()
+    else:
+        assert "forgotten" not in result and store.load("fix")["name"] == "fix"  # the agent can still be resumed
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), ValueError("not a ledger line"), RuntimeError("gh went away")])
+def test_every_way_the_ledger_can_fail_is_reported_and_none_blocks_the_stop(state, repo, fake_tern, monkeypatch, error):
+    start(repo, name="fix")
+
+    def broken(t, **kwargs):
+        raise error
+
+    monkeypatch.setattr(ledger, "record", broken)
+
+    result = server.stop_agent("fix", cleanup=True, force=True)
+
+    assert result["ledger"] == f"not written: {error}" and result["forgotten"] is True
+
+
+def test_a_ledger_line_that_is_written_leaves_nothing_to_report(state, repo, fake_tern):
+    start(repo, name="fix")
+
+    result = server.stop_agent("fix")
+
+    assert "ledger" not in result and [e["name"] for e in ledger.load()] == ["fix"]
 
 
 def test_a_cleanup_that_is_refused_writes_nothing(state, repo, fake_tern):

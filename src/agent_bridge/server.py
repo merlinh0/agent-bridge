@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import time
@@ -28,6 +29,8 @@ from mcp.types import ToolAnnotations
 from . import accounts, agents, checkouts, ledger, proc, store, tern, transcripts
 from . import catalog as cat
 from .models import OMP, Models
+
+log = logging.getLogger("agent_bridge")
 
 TERN_SESSION = os.environ.get("AGENT_BRIDGE_TERN_SESSION", "agents")
 OMP_SESSIONS = Path(os.environ.get("AGENT_BRIDGE_OMP_SESSIONS") or Path.home() / ".omp/agent/sessions")
@@ -935,6 +938,18 @@ def _owned_copy(t: dict) -> bool:
     return t["isolation"] == "ovnfs" or _inside(t["cwd"], store.WORKTREES)
 
 
+def _write_ledger(t: dict, result: dict) -> None:
+    """Write the agent's ledger line, before its record and its session files go. A line that cannot be written is logged and
+    said in `result["ledger"]`, never raised: the cause can outlast anything the user does here (an adopted session whose
+    transcript is gone, a ledger file that does not parse), and raising would keep the agent from being stopped, or stop the
+    cleanup after its tab was closed, for as long as it stood."""
+    try:
+        ledger.record(t, ended=True)
+    except (OSError, ValueError, RuntimeError) as e:
+        log.warning("ledger: could not write %s's line: %s", t["name"], e)
+        result["ledger"] = f"not written: {e}"
+
+
 @mcp.tool(title="Stop an agent", annotations=DESTRUCTIVE)
 def stop_agent(name: str, cleanup: bool = False, force: bool = False) -> dict:
     """Stop an agent.
@@ -944,19 +959,22 @@ def stop_agent(name: str, cleanup: bool = False, force: bool = False) -> dict:
     when the copy has uncommitted files or commits not merged into the repository's current HEAD,
     unless force=True, which discards that work.
     An adopted session is only forgotten: its tab, directory, branch and transcript are left alone.
+    The agent's line is written in the ledger first; when that fails the result says `"ledger": "not written: <why>"` and the
+    stop goes on.
     """
     t = store.load(name)
+    result: dict = {"name": name}
     if t.get("adopted"):
-        ledger.record(t, ended=True)  # before the record goes: the ledger keeps what the agent cost and how it ended
+        result |= {"forgotten": True, "tab": "left open"}
+        _write_ledger(t, result)  # before the record goes: the ledger keeps what the agent cost and how it ended
         store.forget(name)
-        return {"name": name, "forgotten": True, "tab": "left open"}
+        return result
     owned = _owned_copy(t)
     if cleanup and owned and not force:
         reason = checkouts.unsaved_work(t["repo"], t["cwd"], t["branch"])
         if reason:
             hint = checkouts.bring_back_hint(t["isolation"], name, t["branch"])
             raise RuntimeError(f"refusing cleanup of {name}: {reason}. First {hint}, or pass force=True to discard that work.")
-    result: dict = {"name": name}
     blocks = tern.scan()
     if t.get("block") in blocks:
         if not tern.close(t["block"], agents.window(t, blocks)):
@@ -964,7 +982,7 @@ def stop_agent(name: str, cleanup: bool = False, force: bool = False) -> dict:
         result["tab"] = "closed"
     if _is_desk(t):
         store.ready_file(name).unlink(missing_ok=True)  # the session is over, whatever its gate had time to remove
-    ledger.record(t, ended=True)  # before cleanup deletes the session files its cost is read from
+    _write_ledger(t, result)  # before cleanup deletes the session files its cost is read from
     if not cleanup:
         return result
     if owned:
