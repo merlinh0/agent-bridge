@@ -184,10 +184,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     allowed = store.read_config().get("allow_auto_approve")
     print(f"  auto_approve: {'allowed' if allowed else 'refused (enable with `agent-bridge auto-approve on`)'}")
     print(f"  notifications: {'on' if NOTIFY_HOOK.exists() else 'off (enable with `agent-bridge notify on`)'}")
-    from . import agents, voice
+    from . import agents, inbox, voice
 
     print(f"  voice notes: {'ready (local whisper.cpp)' if voice.find() else 'off: ' + '; '.join(voice.missing())}")
     print(f"  ship and PR follow-up: {'ready (gh)' if agents.GH else 'off: install the GitHub CLI (gh), then `gh auth login`'}")
+    forge = inbox.find_forge()
+    print(
+        f"  forge's inbox on the phone: {'ready (' + forge + ')' if forge else 'off: install forge, or set AGENT_BRIDGE_FORGE'}"
+    )
     print("\nAll required checks passed." if all(required) else "\nSome required checks failed.")
     sys.exit(0 if all(required) else 1)
 

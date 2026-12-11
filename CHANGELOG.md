@@ -92,3 +92,12 @@
   many times it was tried. Taking a repository off `steward_auto`, or an unreadable list, turns Auto off. When the agent's checkout
   has `.claude/skills/steward/SKILL.md`, every request tells the agent to read it first. The switch, attempts and hand-overs are
   kept in `telegram.json` and dropped with the agent. `pr_status` also reports the pull request's head, base and conflict state.
+- forge's inbox on the phone: the items forge leaves in `inbox/` of its state directory (`$XDG_STATE_HOME/forge`, else
+  `~/.local/state/forge`: where forge writes it) are posted once each in a `forge` topic, the title in bold (an entity,
+  never markup) and the body as plain text, hidden characters shown as `⟨U+XXXX⟩`, links not previewed, with **Approve** and
+  **Reject** when the item has actions. A tap checks the item is what was shown (a rewritten one is posted again and nothing is
+  applied), writes `<id>.answer`, runs `forge inbox apply <id>` from the home directory (10 minutes at most, then it is stopped
+  with what it started) and edits the message with ✅ / 🚫 and forge's message, or ⚠ with its message, exit code and last stderr
+  line. An applied item shows its outcome again, an answered but unapplied one keeps its buttons for a retry, and items are read
+  as untrusted files (exact names, no links, bounded sizes, every field checked). Posted items are kept in `telegram.json` until
+  forge prunes them. `agent-bridge doctor` reports whether forge is found; `AGENT_BRIDGE_FORGE` points at it.

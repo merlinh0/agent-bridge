@@ -15,11 +15,34 @@ from pathlib import Path
 
 import pytest
 
-from agent_bridge import remote
+from agent_bridge import inbox, remote
 from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
 
 ME, STRANGER = 111, 999
+
+# What `forge inbox apply <id>` does, as far as agent-bridge can tell: reads <id>.answer in $FAKE_FORGE_INBOX and writes <id>.result.
+# FAKE_FORGE_MODE: ok (the default), fail (exit 1, the result says why), crash (exit 3, a traceback), silent (exit 0, no result),
+# soft (exit 0, a result that says it failed), odd (exit 1, a result that says it worked), hang.
+FAKE_FORGE = """#!/bin/sh
+[ $# -eq 3 ] && [ "$1" = inbox ] && [ "$2" = apply ] || { echo "usage: forge inbox apply <id>" >&2; exit 2; }
+id=$3
+dir=$FAKE_FORGE_INBOX
+pwd > "$dir/$id.cwd"
+answer=$(cat "$dir/$id.answer") || { echo "forge: error: no answer for $id" >&2; exit 2; }
+result() { printf '{"ok": %s, "message": "%s", "at": "2026-12-11T03:00:00Z"}\\n' "$1" "$2" > "$dir/$id.tmp" && mv "$dir/$id.tmp" "$dir/$id.result"; }
+case ${FAKE_FORGE_MODE:-ok} in
+  ok) if [ "$answer" = approve ]; then result true "added to checklist.yml in the profile"; else result true "rejected: nothing changed"; fi ;;
+  fail) result false "the profile has uncommitted changes"; echo "forge: error: the profile has uncommitted changes" >&2; exit 1 ;;
+  crash) echo "Traceback (most recent call last):" >&2; echo "ValueError: boom" >&2; exit 3 ;;
+  silent) exit 0 ;;
+  soft) result false "nothing was changed: the profile moved" ;;
+  odd) result true "added"; exit 1 ;;
+  hang) sleep 30 & sleep 30 ;;
+  long) result true "$(head -c 400 /dev/zero | tr '\\0' x)" ;;
+  longfail) result false "$(head -c 400 /dev/zero | tr '\\0' x)"; echo "forge: error: $(head -c 600 /dev/zero | tr '\\0' y)" >&2; exit 1 ;;
+esac
+"""
 
 
 class FakeApi:
@@ -34,6 +57,7 @@ class FakeApi:
         self.messages: dict[int, str] = {}  # message id → its text as Telegram shows it now
         self.next_message = 500
         self.markups: dict[int, list[list[dict]]] = {}  # message id → its inline keyboard as Telegram shows it now
+        self.entities: dict[int, list[dict]] = {}  # message id → its entities (a bold title), as Telegram gives them back
 
     def __call__(self, method: str, params: dict) -> object:
         if method in self.failing:
@@ -60,6 +84,8 @@ class FakeApi:
             self.messages[message_id] = params["text"]
             if "reply_markup" in params:
                 self.markups[message_id] = params["reply_markup"]["inline_keyboard"]
+            if "entities" in params:
+                self.entities[message_id] = params["entities"]
             return {"message_id": message_id}
         if method == "editMessageText":
             if params["message_id"] not in self.messages:
@@ -69,6 +95,10 @@ class FakeApi:
                 self.markups[params["message_id"]] = params["reply_markup"]["inline_keyboard"]
             else:
                 self.markups.pop(params["message_id"], None)  # no keyboard given: Telegram removes it
+            if "entities" in params:
+                self.entities[params["message_id"]] = params["entities"]
+            else:
+                self.entities.pop(params["message_id"], None)  # no entities given: the text is plain again
         if method == "editMessageReplyMarkup":
             if params["message_id"] not in self.messages:
                 raise TelegramError(method, "HTTP 400: Bad Request: message to edit not found", 400)
@@ -121,6 +151,12 @@ class FakeAgents:
         self.auto_repos: frozenset[str] | Exception = frozenset()  # config.json steward_auto, or how reading it fails
         self.skills: set[str] = set()  # the agents whose repository has a steward skill
         self.busy_after_message = False  # a message typed into an agent starts its next turn, as it does for real
+        self.inbox = shots.parent / "inbox"  # forge's inbox
+        self.home = shots.parent / "home"  # where the bot runs `forge inbox apply`
+        self.forge_mode = "ok"  # what the fake forge does (FAKE_FORGE)
+        self.apply_timeout = 5.0  # seconds the bot waits for `forge inbox apply`
+        self.applied: list[str] = []  # the ids `forge inbox apply` was run for
+        self.item_ids = itertools.count(0xAB00000000000001)
         self.request_ids = itertools.count(0xAB000001)
 
     def backend(self) -> Backend:
@@ -137,6 +173,8 @@ class FakeAgents:
             pr_status=self._pr_status,
             screenshots_dir=lambda name: self.shots / name,
             confirm_dir=lambda: self.confirm,
+            inbox_dir=lambda: self.inbox,
+            forge_apply=self._forge_apply,
             download=lambda path: self.downloaded.append(path) or b"OggS-audio",
             upload=self._upload,
             transcribe=self._transcribe,
@@ -154,6 +192,38 @@ class FakeAgents:
         if isinstance(self.auto_repos, Exception):
             raise self.auto_repos
         return self.auto_repos
+
+    def leave(
+        self, title: str = "Add checklist item: money in floats", body: str = "Seen in PR #12 and PR #19.", **fields
+    ) -> str:
+        """An item as forge writes it into its inbox, by its contract; returns its id."""
+        rid = f"{next(self.item_ids):016x}"
+        item = {
+            "version": 1,
+            "id": rid,
+            "kind": "checklist-item",
+            "title": title,
+            "body": body,
+            "actions": ["approve", "reject"],
+            "source": "forge learn",
+            "created_at": "2026-12-11T03:00:00Z",
+            **fields,
+        }
+        self.inbox.mkdir(exist_ok=True)
+        (self.inbox / f"{rid}.json").write_text(json.dumps(item))
+        return rid
+
+    def _forge_apply(self, rid: str) -> tuple[int, str]:
+        """`forge inbox apply`, run for real: the fake forge script, in the home directory the bot would use."""
+        script = self.shots.parent / "bin" / "forge"
+        if not script.exists():
+            script.parent.mkdir(exist_ok=True)
+            script.write_text(FAKE_FORGE)
+            script.chmod(0o755)
+        self.home.mkdir(exist_ok=True)
+        env = {**os.environ, "FAKE_FORGE_INBOX": str(self.inbox), "FAKE_FORGE_MODE": self.forge_mode}
+        self.applied.append(rid)
+        return inbox.apply(rid, forge=str(script), cwd=self.home, env=env, timeout=self.apply_timeout)
 
     def _ship(self, name: str) -> str:
         if self.ship_error:
@@ -260,6 +330,7 @@ def test_pairing_needs_the_printed_code_and_persists(api, agents, settings):
         "prs": {},
         "shots": {},
         "asked": [],
+        "inbox": {},
     }
     sent = api.sent()
     assert sent[:2] == [NOT_PAIRED, NOT_PAIRED] and sent[2].startswith("Paired.")
@@ -1644,6 +1715,8 @@ def tap(
     update["callback_query"]["message"]["text"] = api.messages[message_id] if text is None else text
     if message_id in api.markups:
         update["callback_query"]["message"]["reply_markup"] = {"inline_keyboard": api.markups[message_id]}
+    if message_id in api.entities:
+        update["callback_query"]["message"]["entities"] = api.entities[message_id]
     update["callback_query"]["from"] = {"id": sender}
     receive(b, api, update)
 
@@ -2365,7 +2438,7 @@ def test_the_auto_toggle_belongs_to_one_pull_request_is_kept_and_flips_the_same_
 
     assert saved(settings)["auto"] is True
     assert api.markups[first][0][-1] == {"text": "Auto: on", "callback_data": "autooff:fix-cache"}
-    expected = "🤖 Auto on for PR #123: conflicts, red CI and new review comments go to the agent, 3 tries each"
+    expected = "🤖 Auto on for PR #123: conflicts, red CI and review comments go to the agent, 3 tries each"
     assert api.sent()[-1] == expected
     assert "fix-cache" not in b.pr_due  # read at the next check: red CI may be waiting
 
@@ -2642,7 +2715,7 @@ def test_without_topics_the_steward_lines_name_the_agent(api, agents, settings):
     minute(b, clock)
 
     assert api.sent()[-3:] == [
-        "🤖 fix-cache: Auto on for PR #123: conflicts, red CI and new review comments go to the agent, 3 tries each",
+        "🤖 fix-cache: Auto on for PR #123: conflicts, red CI and review comments go to the agent, 3 tries each",
         "⚠ fix-cache: PR #123 conflicts with main",
         "🔧 fix-cache: Auto: merging main into its branch (attempt 1 of 3)",
     ]
@@ -2745,5 +2818,455 @@ def test_the_steward_notes_load_and_damaged_ones_are_refused(settings):
         {"escalated": [1]},
     ):
         settings.write_text(json.dumps({**base, "prs": {"a": {**note, **bad}}}))
+        with pytest.raises(RuntimeError, match="unexpected values|is corrupt"):
+            remote.Settings.load(settings)
+
+
+# ---------------------------------------------------------------- forge's inbox
+
+
+def forge_bridge(api, agents, settings, log=None) -> Bridge:
+    return bridge(api, agents, paired(settings), log)
+
+
+def sent_items(api: FakeApi) -> list[dict]:
+    """The parameters of every message sent into the forge topic, in order."""
+    thread = api.topic_ids["forge"]
+    return [p for m, p in api.calls if m == "sendMessage" and p.get("message_thread_id") == thread]
+
+
+def posted_item(b: Bridge, api: FakeApi, agents: FakeAgents, **fields) -> tuple[str, int, str]:
+    """Leave an item, let the bot post it: (its id, the id of its message, the text of that message)."""
+    rid = agents.leave(**fields)
+    b.tick()
+    return rid, api.last_message(), api.sent()[-1]
+
+
+def test_a_forge_item_is_posted_once_in_the_forge_topic_with_a_bold_title_the_body_and_buttons(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    title = "Add checklist item: money in floats"
+    rid = agents.leave(title, "Evidence: PR #12 and #19.\n\n- a *star*, `code`, <b>tag</b> & [link](https://x.example)")
+
+    b.tick()
+    b.tick()
+
+    (params,) = sent_items(api)
+    assert params["text"] == f"{title}\n\nEvidence: PR #12 and #19.\n\n- a *star*, `code`, <b>tag</b> & [link](https://x.example)"
+    assert params["entities"] == [{"type": "bold", "offset": 0, "length": len(title)}]
+    assert "parse_mode" not in params and params["link_preview_options"] == {"is_disabled": True}
+    assert api.last_buttons() == [f"approve:{rid}", f"reject:{rid}"]
+    assert [button["text"] for row in api.last_markup() for button in row] == ["Approve", "Reject"]
+    saved_settings = json.loads(settings.read_text())
+    assert saved_settings["inbox"] == {rid: inbox.read_item(agents.inbox, rid).digest}
+    assert (
+        saved_settings["topics"]["@forge"] == api.topic_ids["forge"]
+    )  # the topic is Telegram's "forge"; no agent can be called @forge
+
+
+@pytest.mark.parametrize("kind", ["report", "alert"])
+def test_a_report_or_an_alert_is_posted_once_and_has_no_buttons(api, agents, settings, kind):
+    b = forge_bridge(api, agents, settings)
+    rid = agents.leave("forge learn: no new fixes since Monday", "Three repositories read.", kind=kind, actions=[])
+
+    b.tick()
+    b.tick()
+
+    (params,) = sent_items(api)
+    assert params["text"].startswith("forge learn: no new fixes since Monday\n\nThree") and "reply_markup" not in params
+    assert rid in json.loads(settings.read_text())["inbox"]
+
+
+def test_the_bold_title_is_measured_the_way_telegram_counts_in_utf16(api, agents, settings):
+    title = "🚀 Ship it: ünïcode ✅ 𝒳"
+    agents.leave(title)
+
+    forge_bridge(api, agents, settings).tick()
+
+    (params,) = sent_items(api)
+    assert params["entities"] == [{"type": "bold", "offset": 0, "length": sum(2 if ord(c) > 0xFFFF else 1 for c in title)}]
+
+
+def test_hidden_characters_in_an_item_show_as_their_code_points_so_that_what_is_approved_is_what_is_read(api, agents, settings):
+    agents.leave("Add a rule\u202e gnirts", "Allow\u200b the key\x1b[31m red")
+
+    forge_bridge(api, agents, settings).tick()
+
+    (params,) = sent_items(api)
+    assert params["text"] == "Add a rule⟨U+202E⟩ gnirts\n\nAllow⟨U+200B⟩ the key⟨U+001B⟩[31m red"
+    assert params["entities"] == [{"type": "bold", "offset": 0, "length": len("Add a rule⟨U+202E⟩ gnirts")}]
+
+
+def test_an_item_is_posted_once_a_restart_does_not_repeat_it_and_what_forge_pruned_is_forgotten(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    first = agents.leave("First")
+    b.tick()
+    again = forge_bridge(api, agents, settings)  # the bot was restarted
+    again.tick()
+    assert len(sent_items(api)) == 1
+
+    second = agents.leave("Second")
+    again.tick()
+    assert [p["text"].split("\n")[0] for p in sent_items(api)] == ["First", "Second"]
+
+    (agents.inbox / f"{first}.json").unlink()  # forge pruned it
+    again.tick()
+    assert list(json.loads(settings.read_text())["inbox"]) == [second]
+
+
+def test_an_inbox_that_is_not_there_forgets_nothing(api, agents, settings, tmp_path):
+    log: list[str] = []
+    b = forge_bridge(api, agents, settings, log)
+    rid = agents.leave()
+    b.tick()
+    moved = tmp_path / "moved"
+    agents.inbox.rename(moved)  # an unmounted disk, say
+
+    b.tick()
+    assert list(json.loads(settings.read_text())["inbox"]) == [rid] and log == []
+    moved.rename(agents.inbox)
+    b.tick()
+
+    assert len(sent_items(api)) == 1  # back again: not posted a second time
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_an_inbox_that_cannot_be_read_is_logged_once_and_the_bot_goes_on(api, agents, settings):
+    log: list[str] = []
+    b = forge_bridge(api, agents, settings, log)
+    agents.leave()
+    agents.inbox.chmod(0o000)
+    try:
+        b.tick()
+        b.tick()
+    finally:
+        agents.inbox.chmod(0o755)
+
+    assert len([line for line in log if "Could not read forge's inbox" in line]) == 1 and api.sent() == []
+    b.tick()
+    assert len(sent_items(api)) == 1  # readable again
+
+
+def test_items_are_posted_oldest_first(api, agents, settings):
+    newest, middle, oldest = (agents.leave(title) for title in ("Newest", "Middle", "Oldest"))
+    now = time.time()
+    for rid, age in ((newest, 100), (middle, 200), (oldest, 300)):  # the file times say so, not the ids
+        os.utime(agents.inbox / f"{rid}.json", (now - age, now - age))
+
+    forge_bridge(api, agents, settings).tick()
+
+    assert [p["text"].split("\n")[0] for p in sent_items(api)] == ["Oldest", "Middle", "Newest"]
+
+
+def test_an_item_that_is_not_what_forge_writes_is_said_once_and_the_others_still_come(api, agents, settings):
+    good = agents.leave("A good one", "Fine.")
+    bad = "ab0000000000000f"
+    (agents.inbox / f"{bad}.json").write_text("this is not json")
+    os.utime(agents.inbox / f"{bad}.json", (time.time() - 60, time.time() - 60))  # before the good one
+    target = agents.inbox / "target.txt"
+    target.write_text(json.dumps({"version": 1}))
+    (agents.inbox / "ab00000000000010.json").symlink_to(target)  # a link is not an item, whatever it points at
+    for name in ("AB0000000000000E.json", "ab000000000000d.json", f".{good}.json.tmp", "notes.txt", f"{good}.answer"):
+        (agents.inbox / name).write_text("{}")  # not named like an item: never read
+    (agents.inbox / "ab00000000000011.json").mkdir()
+    b = forge_bridge(api, agents, settings)
+
+    b.tick()
+    b.tick()
+
+    assert [p["text"] for p in sent_items(api)] == [
+        f"⚠ forge inbox item {bad} is not JSON; it is not shown",
+        "A good one\n\nFine.",
+    ]
+    assert list(json.loads(settings.read_text())["inbox"]) == [good]  # the unreadable one is looked at again each time
+
+    (agents.inbox / f"{bad}.json").write_text(json.dumps({**json.loads((agents.inbox / f"{good}.json").read_text()), "id": bad}))
+    b.tick()
+    assert sent_items(api)[-1]["text"] == "A good one\n\nFine." and len(sent_items(api)) == 3  # forge fixed it: it is shown now
+
+
+def test_without_topics_the_item_says_it_comes_from_forge(api, agents, settings):
+    api.failing.add("setMySettings")
+    agents.leave("Add a rule")
+
+    forge_bridge(api, agents, settings).tick()
+
+    (text,) = api.sent()
+    assert text.startswith("forge: Add a rule") and api.thread_of_last() is None
+    params = next(p for m, p in api.calls if m == "sendMessage")
+    assert params["entities"] == [{"type": "bold", "offset": len("forge: "), "length": len("Add a rule")}]
+
+
+def test_text_written_in_the_forge_topic_is_explained_not_sent_to_an_agent_or_the_orchestrator(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    agents.leave()
+    b.tick()
+    thread = api.topic_ids["forge"]
+
+    receive(b, api, in_topic(text_update(1, "hello"), thread))
+
+    assert api.sent()[-1] == "This topic shows what forge leaves for you: tap Approve or Reject on its messages."
+    assert agents.to_agent == [] and agents.to_orchestrator == []
+
+    receive(b, api, in_topic(text_update(2, "/report"), thread))  # the forge topic is no agent's: no agent is meant by "/report"
+
+    assert api.sent()[-1] == "Usage: /report <agent>"
+
+
+def test_an_item_too_long_for_one_message_comes_in_parts_with_the_title_first_and_the_buttons_on_the_last(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid = agents.leave("A long one", "\u200b" * 3500)  # each of them is shown as ⟨U+200B⟩: 28 000 characters
+
+    b.tick()
+
+    parts = sent_items(api)
+    assert len(parts) == 8 and all(len(p["text"]) <= remote.INBOX_PART_MAX for p in parts)
+    assert "entities" in parts[0] and all("entities" not in p for p in parts[1:])
+    assert all("reply_markup" not in p for p in parts[:-1]) and api.last_buttons() == [f"approve:{rid}", f"reject:{rid}"]
+    tap(b, api, f"approve:{rid}")  # the line that the tap adds fits under Telegram's limit on the longest last part
+    assert api.edits()[-1][1].endswith("\n\n✅ added to checklist.yml in the profile")
+
+
+@pytest.mark.parametrize(
+    ("mode", "ending"),
+    [
+        ("long", "\n\n✅ " + "x" * 400),  # forge cuts its messages at 400 characters: all of them are shown
+        (
+            "longfail",
+            "x" * 399 + "… (exit 1). To retry, run on the Mac: forge inbox apply {rid}",
+        ),  # more than that is cut, not refused
+    ],
+)
+def test_the_longest_answer_fits_on_the_longest_part_of_an_item(api, agents, settings, mode, ending):
+    agents.forge_mode = mode
+    b = forge_bridge(api, agents, settings)
+    rid = agents.leave("A long one", "\u200b" * 3500)
+    b.tick()
+    posted = api.last_message()
+
+    tap(b, api, f"approve:{rid}")
+
+    assert api.messages[posted].endswith(ending.format(rid=rid)) and len(api.messages[posted]) <= 4096
+
+
+def test_approve_records_the_answer_runs_forge_from_the_home_directory_and_says_what_it_did(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+
+    tap(b, api, f"approve:{rid}")
+
+    assert (agents.inbox / f"{rid}.answer").read_text() == "approve" and agents.applied == [rid]
+    assert Path((agents.inbox / f"{rid}.cwd").read_text().strip()).resolve() == agents.home.resolve()
+    assert api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+    assert posted not in api.markups  # the buttons are gone
+    assert api.entities[posted] == [{"type": "bold", "offset": 0, "length": len("Add checklist item: money in floats")}]
+    assert sorted(os.listdir(agents.inbox)) == sorted(
+        f"{rid}.{ext}" for ext in ("answer", "cwd", "json", "result")
+    )  # nothing left over
+    assert ("answerCallbackQuery", {"callback_query_id": "cb"}) in api.calls
+
+
+def test_reject_is_recorded_and_applied_too(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+
+    tap(b, api, f"reject:{rid}")
+
+    assert (agents.inbox / f"{rid}.answer").read_text() == "reject" and agents.applied == [rid]
+    assert api.messages[posted] == f"{text}\n\n🚫 rejected: nothing changed"
+
+
+@pytest.mark.parametrize(
+    ("mode", "line"),
+    [
+        ("fail", "⚠ the profile has uncommitted changes · forge: error: the profile has uncommitted changes (exit 1)"),
+        ("crash", "⚠ ValueError: boom (exit 3)"),
+        ("silent", "⚠ it exited 0 but wrote no result (exit 0)"),
+        ("soft", "⚠ nothing was changed: the profile moved (exit 0)"),
+        ("odd", "⚠ no output (exit 1)"),  # a result that says ok does not make a failing exit a success
+    ],
+)
+def test_a_forge_that_fails_is_reported_with_its_exit_code_and_its_last_line_and_never_as_done(api, agents, settings, mode, line):
+    agents.forge_mode = mode
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+
+    tap(b, api, f"approve:{rid}")
+
+    assert api.messages[posted] == f"{text}\n\n{line}. To retry, run on the Mac: forge inbox apply {rid}"
+    assert posted not in api.markups and "✅" not in api.messages[posted]
+
+
+def test_a_forge_that_takes_too_long_is_stopped_and_the_answer_is_kept_for_a_tap_to_finish(api, agents, settings):
+    agents.forge_mode, agents.apply_timeout = "hang", 0.3
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+
+    started = time.monotonic()
+    tap(b, api, f"approve:{rid}")
+
+    assert time.monotonic() - started < 5  # the sleeping children were stopped with it: they do not hold the bot up
+    assert (agents.inbox / f"{rid}.answer").read_text() == "approve" and not (agents.inbox / f"{rid}.result").exists()
+    assert api.sent()[-1] == (
+        "⚠ forge inbox apply took more than 0.3 s and was stopped. Your answer is kept: tap Approve again to retry."
+    )
+    assert api.messages[posted] == text and posted in api.markups  # the item itself is untouched, its buttons stay
+
+    agents.forge_mode = "ok"
+    tap(b, api, f"approve:{rid}", posted, update_id=901)
+
+    assert agents.applied == [rid, rid] and api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+
+
+def test_the_other_button_of_an_answered_but_unapplied_item_is_refused_and_the_first_answer_stands(api, agents, settings):
+    agents.forge_mode, agents.apply_timeout = "hang", 0.3
+    b = forge_bridge(api, agents, settings)
+    rid, posted, _text = posted_item(b, api, agents)
+    tap(b, api, f"approve:{rid}")
+
+    tap(b, api, f"reject:{rid}", posted, update_id=901)
+
+    assert api.sent()[-1] == "⚠ Already answered approve and not applied yet: tap Approve to finish it."
+    assert (agents.inbox / f"{rid}.answer").read_text() == "approve" and agents.applied == [rid]
+    assert posted in api.markups
+
+
+def test_forge_missing_is_said_and_the_answer_is_kept(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, _text = posted_item(b, api, agents)
+
+    def missing(_: str) -> tuple[int, str]:
+        raise RuntimeError("forge was not found on PATH: install it (github.com/merlinh0/forge) or set AGENT_BRIDGE_FORGE")
+
+    b.backend = dataclasses.replace(b.backend, forge_apply=missing)
+    tap(b, api, f"approve:{rid}")
+
+    assert api.sent()[-1].startswith("⚠ forge was not found on PATH") and api.sent()[-1].endswith("tap Approve again to retry.")
+    assert (agents.inbox / f"{rid}.answer").read_text() == "approve" and posted in api.markups
+
+
+def test_a_second_tap_shows_the_outcome_without_running_forge_again(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    tap(b, api, f"approve:{rid}")
+
+    tap(b, api, f"approve:{rid}", posted, text, update_id=901)  # a keyboard that had not been updated yet
+    tap(b, api, f"reject:{rid}", posted, text, update_id=902)  # and its other button
+
+    assert agents.applied == [rid] and (agents.inbox / f"{rid}.answer").read_text() == "approve"
+    assert api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+
+
+def test_an_item_that_changed_after_it_was_posted_is_not_applied_and_is_shown_again(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents, body="Seen in PR #12.")
+    path = agents.inbox / f"{rid}.json"
+    path.write_text(
+        json.dumps({**json.loads(path.read_text()), "body": "Seen in PR #12 and PR #99: it now adds a line to the rules."})
+    )
+
+    tap(b, api, f"approve:{rid}")
+
+    assert not (agents.inbox / f"{rid}.answer").exists() and agents.applied == []
+    expected = f"{text}\n\n⚠ This item changed after it was posted: nothing was done. The new version follows."
+    assert api.messages[posted] == expected and posted not in api.markups
+    fresh = api.last_message()
+    assert fresh != posted and "it now adds a line to the rules" in api.messages[fresh]
+    assert api.last_buttons() == [f"approve:{rid}", f"reject:{rid}"]
+
+    tap(b, api, f"approve:{rid}", fresh, update_id=901)  # on what was shown last, the decision is applied
+
+    assert agents.applied == [rid] and api.messages[fresh].endswith("✅ added to checklist.yml in the profile")
+
+
+def test_an_item_forge_removed_or_never_offered_an_action_for_is_refused_with_nothing_written(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    gone, gone_msg, gone_text = posted_item(b, api, agents)
+    only, only_msg, only_text = posted_item(b, api, agents, actions=["approve"])
+    report, report_msg, report_text = posted_item(b, api, agents, kind="report", actions=[])
+    (agents.inbox / f"{gone}.json").unlink()
+
+    tap(b, api, f"approve:{gone}", gone_msg, update_id=901)
+    tap(b, api, f"reject:{only}", only_msg, update_id=902)  # a button of nobody's making
+    tap(b, api, f"approve:{report}", report_msg, update_id=903)
+
+    assert api.messages[gone_msg] == f"{gone_text}\n\n⚠ This item is gone from forge's inbox: nothing was done."
+    assert api.messages[only_msg] == f"{only_text}\n\n⚠ This item does not offer reject: nothing was done."
+    assert api.messages[report_msg] == f"{report_text}\n\n⚠ This item does not offer approve: nothing was done."
+    assert agents.applied == [] and not list(agents.inbox.glob("*.answer"))
+
+
+@pytest.mark.parametrize(
+    "data", ["approve:../../etc/passwd", "approve:AB00000000000001", "approve:ab0000000000000", "approve:", "reject:xyz"]
+)
+def test_a_button_with_a_bad_item_id_changes_nothing(api, agents, settings, data):
+    log: list[str] = []
+    b = forge_bridge(api, agents, settings, log)
+    _rid, posted, _text = posted_item(b, api, agents)
+
+    tap(b, api, data, posted, update_id=901)
+
+    assert not list(agents.inbox.glob("*.answer")) and agents.applied == [] and api.edits() == []
+    assert any("invalid id" in line for line in log)
+
+
+def test_only_the_paired_account_can_answer_a_forge_item_and_a_typed_command_cannot(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, _text = posted_item(b, api, agents)
+
+    tap(b, api, f"approve:{rid}", posted, sender=STRANGER, update_id=901)
+    receive(b, api, text_update(902, f"/approve {rid}"))
+
+    assert not list(agents.inbox.glob("*.answer")) and agents.applied == []
+    assert api.sent()[-1] == "Unknown command /approve. Send /help for the list."
+
+
+def test_an_answer_that_is_a_link_is_refused(api, agents, settings, tmp_path):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text("approve")
+    (agents.inbox / f"{rid}.answer").symlink_to(elsewhere)
+
+    tap(b, api, f"approve:{rid}")
+
+    assert (
+        api.messages[posted] == f"{text}\n\n⚠ This item is a link, which is refused: nothing was done." and agents.applied == []
+    )
+
+
+def test_the_live_backend_looks_in_forges_state_directory_and_runs_forge_from_the_home_directory(tmp_path, monkeypatch):
+    home, state, bin_dir = tmp_path / "home", tmp_path / "xdg", tmp_path / "bin"
+    inbox_dir = state / "forge" / "inbox"
+    for directory in (home, inbox_dir, bin_dir):
+        directory.mkdir(parents=True)
+    script = bin_dir / "forge"
+    script.write_text(FAKE_FORGE)
+    script.chmod(0o755)
+    monkeypatch.setenv("FORGE_STATE_DIR", str(tmp_path / "forge-ignores-this"))
+    for name, value in (
+        ("HOME", home),
+        ("XDG_STATE_HOME", state),
+        ("AGENT_BRIDGE_FORGE", script),
+        ("FAKE_FORGE_INBOX", inbox_dir),
+    ):
+        monkeypatch.setenv(name, str(value))
+    backend = remote.live_backend(["agent-bridge", "serve"], lambda path: b"", lambda method, params, files: None)
+    rid = "ab00000000000001"
+    (inbox_dir / f"{rid}.answer").write_text("approve")
+
+    assert backend.inbox_dir() == inbox_dir
+    assert backend.forge_apply(rid) == (0, "")
+    assert Path((inbox_dir / f"{rid}.cwd").read_text().strip()).resolve() == home.resolve()
+
+
+def test_the_posted_items_are_saved_and_a_damaged_list_is_refused(settings):
+    base = {"user_id": ME, "chat_id": ME, "offset": 3}
+    settings.write_text(json.dumps(base))
+    assert remote.Settings.load(settings).inbox == {}
+    settings.write_text(json.dumps({**base, "inbox": {"ab00000000000001": "0123456789abcdef"}}))
+    assert remote.Settings.load(settings).inbox == {"ab00000000000001": "0123456789abcdef"}
+
+    for bad in (["ab00000000000001"], {"AB00000000000001": "x"}, {"../x": "x"}, {"ab00000000000001": 1}):
+        settings.write_text(json.dumps({**base, "inbox": bad}))
         with pytest.raises(RuntimeError, match="unexpected values|is corrupt"):
             remote.Settings.load(settings)
