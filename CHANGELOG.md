@@ -79,3 +79,16 @@
   tab; otherwise the session is resumed in a new tab first.
 - The orchestrator sends anything outside a repository (Slack, Linear, HubSpot, the web) to one desk agent named
   `desk`. Node tests for the gate run in CI (`node --test tests/ts/*.test.ts`).
+- Steward, on the pull request follow-up: a `⚠ PR #123 conflicts with main` line with a **Merge base** button when GitHub reports
+  a conflict with the base branch (unknown, while GitHub works it out, is not "no conflict"), then `✅ No conflicts with main
+  any more`. Merge base types into the agent's session: fetch and merge the base (never rebase, never force-push), resolve the
+  conflicts keeping the intent of both sides, run the repository's checks, push to the same branch; if the two intents cannot both
+  hold the agent aborts and says what clashes.
+- Steward Auto: a per-pull-request switch (the `Auto: off` button, off by default, off again on a new pull request) offered only
+  for repositories listed in `steward_auto` in `config.json`: a conflict, red CI and new Bugbot or AI Review comments are then handed
+  to an idle agent without a tap, as the buttons do, one request per check (conflict, then CI, then comments), and a conflict or CI
+  failure once per head commit. Each issue (conflict by base commit, check by name, finding by reviewer, file and title) is handed
+  over three times at most, taps counted and never reset, then one `🆘 needs you: CI lint, tried 3×` line; a tap after that says how
+  many times it was tried. Taking a repository off `steward_auto`, or an unreadable list, turns Auto off. When the agent's checkout
+  has `.claude/skills/steward/SKILL.md`, every request tells the agent to read it first. The switch, attempts and hand-overs are
+  kept in `telegram.json` and dropped with the agent. `pr_status` also reports the pull request's head, base and conflict state.

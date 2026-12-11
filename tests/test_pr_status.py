@@ -10,7 +10,10 @@ import pytest
 from agent_bridge import agents
 
 AGENT = {"name": "fix", "cwd": "/work/fix", "branch": "agent/fix"}
-LIST_FIELDS = "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt"
+LIST_FIELDS = (
+    "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt,"
+    "headRefOid,baseRefName,mergeable,mergeStateStatus"
+)
 SHIPPED_AT = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc).timestamp()
 PREVIEW_COMMENT = "<!-- vercel-preview-url -->\n🚀 Preview: https://app-git-agent-fix-acme.vercel.app."
 
@@ -55,6 +58,10 @@ def row(**fields) -> dict:
         "isCrossRepository": False,
         "createdAt": "2026-12-01T10:00:00Z",
         "closedAt": None,
+        "headRefOid": "h1",
+        "baseRefName": "main",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
         **fields,
     }
 
@@ -246,6 +253,10 @@ def test_an_open_pull_request_reports_its_checks_bugbots_comments_and_the_previe
                 "severity": "warning",
             },
         ],
+        "head": "h1",
+        "base": "main",
+        "base_sha": None,  # read only while the pull request conflicts
+        "conflicts": False,
     }
     # Both lists come through gh's own {owner}/{repo}, from the agent's checkout, all pages.
     assert [args for _, args in fake.calls[1:]] == [
@@ -253,6 +264,95 @@ def test_an_open_pull_request_reports_its_checks_bugbots_comments_and_the_previe
         ("api", "--paginate", "--slurp", "repos/{owner}/{repo}/issues/7/comments?per_page=100"),
     ]
     assert {cwd for cwd, _ in fake.calls} == {"/work/fix"}
+
+
+@pytest.mark.parametrize(
+    ("mergeable", "merge_state", "conflicts"),
+    [
+        ("CONFLICTING", "DIRTY", True),
+        ("CONFLICTING", "DRAFT", True),  # a draft that conflicts still conflicts
+        ("UNKNOWN", "DIRTY", True),
+        ("MERGEABLE", "CLEAN", False),
+        ("MERGEABLE", "BEHIND", False),  # behind its base is not a conflict
+        ("UNKNOWN", "UNKNOWN", None),  # GitHub is still working it out: not "no conflict"
+        (None, None, None),
+    ],
+)
+def test_a_pull_request_conflicts_when_github_says_so_and_unknown_is_not_no(gh, mergeable, merge_state, conflicts):
+    gh(
+        {
+            "pr list": [row(mergeable=mergeable, mergeStateStatus=merge_state)],
+            "pulls/7/comments": [[]],
+            "issues/7/comments": [[]],
+            "git/ref/heads/main": {"object": {"sha": "b2"}},
+        }
+    )
+
+    pr = agents.pr_status(AGENT)
+
+    assert pr["conflicts"] is conflicts and (pr["head"], pr["base"]) == ("h1", "main")
+    assert pr["base_sha"] == ("b2" if conflicts else None)  # where the base is now, asked only when it matters
+
+
+@pytest.mark.parametrize(
+    ("branch", "quoted"),
+    [("release/1.2", "release/1.2"), ("feature/a b#c?d%", "feature/a%20b%23c%3Fd%25")],
+)
+def test_the_base_branch_is_read_from_the_repository_whatever_its_name_says(gh, branch, quoted):
+    fake = gh(
+        {
+            "pr list": [row(mergeable="CONFLICTING", baseRefName=branch)],
+            "pulls/7/comments": [[]],
+            "issues/7/comments": [[]],
+            "git/ref/heads/": {"ref": f"refs/heads/{branch}", "object": {"sha": "b2", "type": "commit"}},
+        }
+    )
+
+    assert agents.pr_status(AGENT)["base_sha"] == "b2"
+    assert fake.calls[-1] == ("/work/fix", ("api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{quoted}"))
+
+
+def test_a_base_branch_that_cannot_be_read_fails_the_reading_instead_of_naming_another_commit(gh):
+    base = {"pr list": [row(mergeable="CONFLICTING")], "pulls/7/comments": [[]], "issues/7/comments": [[]]}
+    gh({**base, "git/ref/heads/main": RuntimeError("`gh api …` failed (1): HTTP 404")})
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        agents.pr_status(AGENT)
+
+    gh({**base, "git/ref/heads/main": {"object": "nonsense"}})
+    with pytest.raises(RuntimeError, match="unexpected answer from gh"):
+        agents.pr_status(AGENT)
+
+
+@pytest.mark.parametrize(
+    ("config", "repos"),
+    [
+        ({}, frozenset()),  # nothing listed: Auto is offered nowhere
+        ({"steward_auto": []}, frozenset()),
+        ({"steward_auto": ["Merlinh0/Agent-Bridge", "acme/app.v2"]}, frozenset({"merlinh0/agent-bridge", "acme/app.v2"})),
+    ],
+)
+def test_the_repositories_auto_may_act_on_come_from_the_config(state, config, repos):
+    (state / "config.json").write_text(json.dumps(config))
+
+    assert agents.steward_repos() == repos
+
+
+@pytest.mark.parametrize("bad", ["acme/app", ["acme"], ["acme/app/extra"], [1], ["acme/app", ""], {"acme/app": True}])
+def test_a_malformed_steward_auto_is_an_error_never_a_repository_left_out(state, bad):
+    (state / "config.json").write_text(json.dumps({"steward_auto": bad}))
+
+    with pytest.raises(RuntimeError, match="steward_auto"):
+        agents.steward_repos()
+
+
+def test_the_steward_skill_is_the_one_in_the_agents_checkout(tmp_path):
+    agent = {"cwd": str(tmp_path)}
+    assert not agents.has_steward_skill(agent)
+
+    (tmp_path / ".claude/skills/steward").mkdir(parents=True)
+    (tmp_path / ".claude/skills/steward/SKILL.md").write_text("# steward\n")
+
+    assert agents.has_steward_skill(agent)
 
 
 def test_the_newest_preview_comment_wins_and_only_the_workflow_may_write_it(gh):

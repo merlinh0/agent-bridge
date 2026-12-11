@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from . import accounts, checkouts, proc, store, tern, transcripts
 
@@ -31,6 +32,8 @@ REVIEW_BOTS = {"cursor[bot]": "Bugbot", "naboo-ai-reviews[bot]": "AI Review"}
 _AI_REVIEW_META = re.compile(r"<!--\s*ai-review:\s*(\{.*?\})\s*-->", re.DOTALL)
 PREVIEW_AUTHOR = "github-actions[bot]"
 PREVIEW_MARKER = "<!-- vercel-preview-url -->"  # starts the comment where the preview deployment's URL is kept up to date
+STEWARD_SKILL = ".claude/skills/steward/SKILL.md"  # a repository's own instructions for CI, conflicts and review findings
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")  # "owner/repo"
 
 
 def git_root(path: Path | str) -> Path | None:
@@ -197,7 +200,11 @@ def pr_status(t: dict) -> dict | None:
     {"number", "url", "state": open | merged | closed, "draft",
      "checks": [{"name", "state": pending | success | failure, "url"}],
      "preview": the preview deployment's https URL, or None,
-     "comments": [{"id", "path", "line", "body", "url", "reviewer", "severity"}]}  AI reviewers' inline comments
+     "comments": [{"id", "path", "line", "body", "url", "reviewer", "severity"}],  AI reviewers' inline comments
+     "head": the pull request's head commit, "base": its base branch,
+     "base_sha": the commit that branch is at now, read only while the pull request conflicts (else None: GitHub's own
+       baseRefOid is the base as of the pull request's last update, which does not follow the branch),
+     "conflicts": True when it conflicts with its base, False when it does not, None while GitHub has not worked it out}
     The newest pull request of the branch in this repository: a fork's pull request from a branch of the same name
     is not the agent's, and one that closed before the agent was last asked to ship belongs to an earlier life of the
     branch name (None: the agent has not opened its pull request yet).
@@ -207,7 +214,10 @@ def pr_status(t: dict) -> dict | None:
     if not t.get("branch"):
         return None  # no branch, no pull request: a desk agent, or a session outside git
     cwd, account = t["cwd"], t.get("github_account")
-    fields = "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt"
+    fields = (
+        "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt,"
+        "headRefOid,baseRefName,mergeable,mergeStateStatus"
+    )
     try:
         listed = _gh(
             cwd, "pr", "list", "--head", t["branch"], "--state", "all", "--limit", "10", "--json", fields, account=account
@@ -228,14 +238,26 @@ def pr_status(t: dict) -> dict | None:
             "checks": _checks(raw.get("statusCheckRollup") or []),
             "preview": None,
             "comments": [],
+            "head": raw.get("headRefOid"),
+            "base": raw.get("baseRefName"),
+            "base_sha": None,
+            "conflicts": _conflicts(raw.get("mergeable"), raw.get("mergeStateStatus")),
         }
         if pr["state"] == "open":
             pulls, issues = f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}", f"repos/{{owner}}/{{repo}}/issues/{pr['number']}"
             pr["comments"] = _reviews(_gh_list(cwd, f"{pulls}/comments?per_page=100", account))
             pr["preview"] = _preview(_gh_list(cwd, f"{issues}/comments?per_page=100", account))
+            if pr["conflicts"] and pr["base"]:
+                pr["base_sha"] = _tip(cwd, pr["base"], account)
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise RuntimeError(f"unexpected answer from gh ({type(e).__name__}: {e})") from e
     return pr
+
+
+def _tip(cwd: str, branch: str, account: str | None) -> str:
+    """The commit `branch` of the pull request's repository is at now. gh fills {owner} and {repo} from the checkout's remote."""
+    ref = json.loads(_gh(cwd, "api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{quote(branch, safe='/')}", account=account))
+    return ref["object"]["sha"]
 
 
 def _before(when: str | None, epoch: float | None) -> bool:
@@ -263,6 +285,13 @@ def _checks(rollup: list[dict]) -> list[dict]:
     return checks
 
 
+def _conflicts(mergeable: object, merge_state: object) -> bool | None:
+    """Whether a pull request conflicts with its base; None while GitHub has not worked it out (UNKNOWN) or does not say."""
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+        return True
+    return False if mergeable == "MERGEABLE" else None
+
+
 def review_bots() -> dict[str, str]:
     """Review bot login → its name: config.json `review_bots` when set, else REVIEW_BOTS."""
     configured = store.read_config().get("review_bots")
@@ -271,6 +300,24 @@ def review_bots() -> dict[str, str]:
     if not isinstance(configured, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in configured.items()):
         raise RuntimeError('config.json review_bots must map a GitHub login to a name, e.g. {"cursor[bot]": "Bugbot"}')
     return configured
+
+
+def steward_repos() -> frozenset[str]:
+    """The repositories (`owner/repo`, lower case) where the Steward may act without a tap: config.json `steward_auto`.
+
+    Empty when it is not set: Auto is then offered nowhere. A malformed entry is an error, never a repository left out.
+    """
+    configured = store.read_config().get("steward_auto")
+    if configured is None:
+        return frozenset()
+    if not isinstance(configured, list) or not all(isinstance(r, str) and _REPO.fullmatch(r) for r in configured):
+        raise RuntimeError('config.json steward_auto must list repositories as "owner/repo", e.g. ["merlinh0/agent-bridge"]')
+    return frozenset(r.lower() for r in configured)
+
+
+def has_steward_skill(t: dict) -> bool:
+    """Whether the agent's checkout has the repository's steward skill, which the Steward's requests then name."""
+    return (Path(t["cwd"]) / STEWARD_SKILL).is_file()
 
 
 def _reviews(comments: list[dict]) -> list[dict]:
