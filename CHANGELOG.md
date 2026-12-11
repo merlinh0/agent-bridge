@@ -87,7 +87,7 @@
 - Steward Auto: a per-pull-request switch (the `Auto: off` button, off by default, off again on a new pull request) offered only
   for repositories listed in `steward_auto` in `config.json`: a conflict, red CI and new Bugbot or AI Review comments are then handed
   to an idle agent without a tap, as the buttons do, one request per check (conflict, then CI, then comments), and a conflict or CI
-  failure once per head commit. Each issue (conflict by base commit, check by name, finding by reviewer, file and title) is handed
+  failure once per head commit (a base branch that moves on does not ask again for the same head commit). Each issue (conflict by base commit, check by name, finding by reviewer, file and title) is handed
   over three times at most, taps counted and never reset, then one `🆘 needs you: CI lint, tried 3×` line; a tap after that says how
   many times it was tried. Taking a repository off `steward_auto`, or an unreadable list, turns Auto off. When the agent's checkout
   has `.claude/skills/steward/SKILL.md`, every request tells the agent to read it first. The switch, attempts and hand-overs are

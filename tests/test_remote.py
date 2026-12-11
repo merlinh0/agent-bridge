@@ -2333,7 +2333,7 @@ def test_merge_base_has_the_agent_fetch_merge_resolve_check_and_push_never_rebas
     assert "intent of both sides" in message and "git merge --abort" in message
     assert "repository's checks" in message and "plain `git push`" in message and "## Report" in message
     assert "steward skill" not in message
-    assert saved(settings)["attempts"] == {"conflict:b1": 1} and saved(settings)["handed"] == {"conflict:b1": "h1"}
+    assert saved(settings)["attempts"] == {"conflict:b1": 1} and saved(settings)["handed"] == {"conflict": "h1"}
     assert api.sent()[-1] == "⚠ PR #123 conflicts with release/1.2"  # a first try has nothing more to say
 
 
@@ -2645,6 +2645,30 @@ def test_a_new_base_commit_is_a_new_conflict_with_attempts_of_its_own(api, agent
     assert saved(settings)["attempts"] == {"conflict:b1": 3, "conflict:b2": 1}
 
 
+def test_a_base_that_keeps_moving_does_not_hand_the_same_head_commit_over_again(api, agents, settings):
+    clock = Clock()
+    b = listed_bridge(api, agents, settings, clock)
+    switch_on(b, api, agents)
+    agents.prs["fix-cache"] = pull_request(conflicts=True, head="h1")
+    minute(b, clock)
+    assert len(agents.to_agent) == 1 and api.sent()[-1] == "🔧 Auto: merging main into its branch (attempt 1 of 3)"
+
+    for moved in ("b2", "b3"):  # the agent aborted the merge and pushed nothing, and main moves on: its key is a new one
+        agent_is(agents, "idle")
+        agents.prs["fix-cache"] = pull_request(conflicts=True, head="h1", base_sha=moved)
+        minute(b, clock)
+    assert len(agents.to_agent) == 1 and saved(settings)["attempts"] == {"conflict:b1": 1}
+
+    press(b, api, "mergebase:fix-cache")  # a tap is the user's own call: it goes through at the same head commit
+    assert len(agents.to_agent) == 2 and saved(settings)["attempts"] == {"conflict:b1": 1, "conflict:b3": 1}
+
+    agent_is(agents, "idle")
+    agents.prs["fix-cache"] = pull_request(conflicts=True, head="h2", base_sha="b3")  # it pushed, and still conflicts
+    minute(b, clock)
+    assert len(agents.to_agent) == 3 and api.sent()[-1] == "🔧 Auto: merging main into its branch (attempt 2 of 3)"
+    assert saved(settings)["attempts"] == {"conflict:b1": 1, "conflict:b3": 2}
+
+
 def test_auto_that_cannot_reach_the_agent_says_so_once_and_counts_nothing(api, agents, settings):
     clock = Clock()
     b = listed_bridge(api, agents, settings, clock)
@@ -2792,7 +2816,7 @@ def test_the_steward_works_on_what_pr_status_really_returns(state, api, agents, 
         "🔧 Auto: merging main into its branch (attempt 1 of 3)",
     ]
     assert "conflicts with its base branch `main`" in agents.to_agent[0][1]
-    assert saved(settings)["attempts"] == {"conflict:b9": 1} and saved(settings)["handed"] == {"conflict:b9": "h1"}
+    assert saved(settings)["attempts"] == {"conflict:b9": 1} and saved(settings)["handed"] == {"conflict": "h1"}
 
 
 def test_what_the_steward_noted_goes_with_the_agent(api, agents, settings):

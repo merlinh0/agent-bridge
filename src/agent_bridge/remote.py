@@ -244,7 +244,7 @@ class Shipped:
     auto: bool = False  # the Steward hands this pull request's conflicts, red CI and review comments to the agent without a tap
     conflicting: bool = False  # a conflict with the base was said and has not cleared since
     attempts: dict[str, int] = field(default_factory=dict)  # issue key → times it was handed to the agent, by Auto or by a tap
-    handed: dict[str, str] = field(default_factory=dict)  # issue key → the pull request's head when it was last handed over
+    handed: dict[str, str] = field(default_factory=dict)  # issue slot → the pull request's head when it was last handed over
     escalated: list[str] = field(default_factory=list)  # issue keys that "needs you" was said for
 
     def valid(self) -> bool:
@@ -865,10 +865,11 @@ class Bridge:
             request = _review_request(pr, [i.comment for i in issues if i.comment], skill)
         delivered = self.backend.message_agent(name, request)
         before = {i.key: known.attempts.get(i.key, 0) for i in issues}
+        slots = {i.key: i.slot for i in issues}
         for key, count in before.items():
             known.attempts[key] = count + 1
             if kind != "finding" and pr.get("head"):
-                known.handed[key] = pr["head"]  # Auto waits for a push before it hands the same issue over again
+                known.handed[slots[key]] = pr["head"]  # Auto waits for a push before it hands the same issue over again
         if kind == "finding":
             ids = [i.comment["id"] for i in issues if i.comment]
             known.sent = [*known.sent, *ids]
@@ -887,7 +888,8 @@ class Bridge:
         Only to an idle agent (a busy one is looked at again at the next reading), and one request per reading: the
         conflict first, since checks do not run on a conflicting pull request, then CI, then the review comments. An
         issue is handed over STEWARD_ATTEMPTS times at most, taps included; a conflict or a CI failure is handed over
-        once per head commit, so that the agent is not asked again before it has pushed.
+        once per head commit, so that the agent is not asked again before it has pushed (a base branch that moves on
+        is a new conflict with attempts of its own, but not a reason to ask for the same head commit again).
         """
         repos = self._auto_repos()
         if repos is None:
@@ -906,7 +908,7 @@ class Bridge:
         for kind, issues in todo.items():
             due = [i for i in issues if known.attempts.get(i.key, 0) < STEWARD_ATTEMPTS]
             if kind != "finding":
-                due = [i for i in due if pr.get("head") and known.handed.get(i.key) != pr["head"]]
+                due = [i for i in due if pr.get("head") and known.handed.get(i.slot) != pr["head"]]
             if due:
                 self._auto_hand_over(name, pr, known, kind, due)
                 return
@@ -1634,6 +1636,12 @@ class Issue:
     key: str  # the kind and what: conflict:<base commit>, ci:<check name>, finding:<fingerprint>
     label: str  # how the phone names it
     comment: dict | None = None  # a finding's review comment
+
+    @property
+    def slot(self) -> str:
+        """Where the head commit of its last hand-over is kept. All the conflicts of a pull request share one slot, whatever
+        base commit they are named after: main moving on is no news for an agent that has pushed nothing since it was asked."""
+        return "conflict" if self.kind == "conflict" else self.key
 
 
 def _conflict_issue(pr: dict) -> Issue:
