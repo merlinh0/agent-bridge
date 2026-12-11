@@ -45,7 +45,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from . import inbox, store
+from . import inbox, ledger, store
 from .agents import BUSY, STEWARD_SKILL
 from .telegram import (
     JPEG_SIGNATURE,
@@ -76,6 +76,7 @@ ORCHESTRATOR = "orchestrator"
 FATAL_STATUSES = (401, 404)  # the token is wrong or revoked: retrying cannot help
 PR_POLL_SECONDS = 60  # a shipped agent's pull request is read at most this often
 PR_BACKOFF_SECONDS = 300  # ... and this often while reading it keeps failing
+LEDGER_POLL_SECONDS = 1800  # a stopped agent's pull request is read again this often until it merges or closes (unmeasured)
 MAX_FINDINGS = 12  # review comments one tap on Fix hands to the agent
 FINDING_MAX = 1000  # characters of one of them
 MAX_FAILED_CHECKS = 20  # failed checks Fix CI lists to the agent
@@ -154,6 +155,11 @@ class Backend:
     screenshots_dir: Callable[[str], Path]  # where the agent saves its screenshots
     confirm_dir: Callable[[], Path]  # where desk agents' gates leave their requests, and where the answers go
     inbox_dir: Callable[[], Path]  # forge's inbox: where its items are and where the answers go
+    ledger_entries: Callable[[], list[dict]]  # the agent ledger's lines (ledger.load); ValueError when the file is broken
+    ledger_record: Callable[[str, dict], None]  # an agent and its pull request, just read: write its ledger line
+    ledger_settle: Callable[
+        [dict], None
+    ]  # read a stopped agent's pull request again and update its line; RuntimeError if gh fails
     # `forge inbox apply <id>`, run in a thread and stopped when the event is set: (exit code, last stderr line); RuntimeError
     forge_apply: Callable[[str, threading.Event], tuple[int, str]]
     forge_running: Callable[[str], bool | None]  # whether a `forge inbox apply <id>` runs on this machine; None: cannot be told
@@ -186,6 +192,9 @@ def live_backend(server_command: list[str], download: Callable[[str], bytes], up
         screenshots_dir=store.screenshots_dir,
         confirm_dir=lambda: store.CONFIRM,
         inbox_dir=lambda: inbox.directory(os.environ, Path.home()),
+        ledger_entries=ledger.load,
+        ledger_record=lambda name, pr: ledger.record(store.load(name), ended=False, pr=pr),
+        ledger_settle=lambda entry: ledger.settle(entry, ledger.read_pr_of(entry)),
         forge_apply=lambda rid, cancel: inbox.apply(rid, cancel=cancel),
         forge_running=inbox.running,
         download=download,
@@ -282,6 +291,7 @@ class Settings:
     inbox: dict[str, str] = field(default_factory=dict)  # forge items posted: id → digest of the file as it was posted
     # forge answers being applied: id → the answer and the message it was given on, as it was before "⏳ applying…" went on it
     applying: dict[str, dict] = field(default_factory=dict)
+    digest: str = ""  # the ISO week ("2026-W50") the weekly digest was last posted in
 
     @classmethod
     def load(cls, path: Path) -> Settings:
@@ -294,6 +304,7 @@ class Settings:
             settings.asked = data.get("asked", [])
             settings.inbox = data.get("inbox", {})
             settings.applying = data.get("applying", {})
+            settings.digest = data.get("digest", "")
             settings.prs = {name: Shipped(**fields) for name, fields in data.get("prs", {}).items()}
         except (ValueError, AttributeError, TypeError) as e:
             raise RuntimeError(f"{path} is corrupt ({e}); delete it and pair again") from e
@@ -309,6 +320,7 @@ class Settings:
             or not all(isinstance(i, str) for i in settings.asked)
             or not isinstance(settings.inbox, dict)
             or not all(isinstance(k, str) and inbox.ID.fullmatch(k) and isinstance(v, str) for k, v in settings.inbox.items())
+            or not isinstance(settings.digest, str)
             or not isinstance(settings.applying, dict)
             or not all(isinstance(k, str) and inbox.ID.fullmatch(k) and _applying_valid(v) for k, v in settings.applying.items())
         ):
@@ -322,6 +334,7 @@ class Settings:
         data["asked"] = self.asked
         data["inbox"] = self.inbox
         data["applying"] = self.applying
+        data["digest"] = self.digest
         store.write_json(path, data)
 
 
@@ -333,8 +346,10 @@ class Bridge:
         settings_path: Path,
         log: Callable[[str], None],
         clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self.api, self.backend, self.settings_path, self.log, self.clock = api, backend, settings_path, log, clock
+        self.wall = wall  # the date and time of day, for the weekly digest (clock only measures intervals)
         self.settings = Settings.load(settings_path)
         self.pairing_code: str | None = None
         self.pairing_deadline = 0.0
@@ -350,6 +365,11 @@ class Bridge:
         self.steward_failed: str | None = None  # why config.json's steward_auto could not be read: logged once
         self.auto_failed: dict[str, str] = {}  # agent name → why Auto could not hand it something over: said once per reason
         self.inbox_failed: str | None = None  # why forge's inbox could not be read: logged once
+        self.ledger_due: dict[
+            tuple[str, float], float
+        ] = {}  # ledger line (name, started_at) → when its pull request may be read again
+        self.ledger_failed: dict[str, str] = {}  # what failed (a reading, a write) → why: said once per reason
+        self.digest_failed: str | None = None  # why the weekly digest could not be built: said once
         self.inbox_bad: dict[str, str] = {}  # item id → why it cannot be shown: said once per reason
         self.orphans: set[str] = set()  # item ids whose forge outlived the bot that started it, said once
         self.applying: dict[str, Run] = {}  # forge answers that a thread of this process is applying: item id → it
@@ -571,6 +591,8 @@ class Bridge:
         self._finish_applies()
         self._settle_orphans()
         self._post_inbox()
+        self._settle_ledger()
+        self._post_digest(statuses)
         shipped: dict[str, float] = {}  # the agents that were asked to ship
         for status in statuses:
             name, state = status["name"], status["state"]
@@ -747,12 +769,14 @@ class Bridge:
         known = self._noticed(name, number)
         if state != "open":
             if known.state != state:
+                self._ledger(name, pr)
                 self.send(self._line(name, "🟣" if state == "merged" else "🚫", f"PR #{number} {state}"), agent=name)
                 known.state, known.done = state, True
                 self._save()
             return
         offer = self._auto_listed(pr)  # Auto can be switched on here: the pull request's repository is in steward_auto
         if known.state != "open":
+            self._ledger(name, pr)
             links = [{"text": "PR", "url": pr["url"]}]
             if preview:
                 links.append({"text": "Preview", "url": preview})
@@ -789,6 +813,76 @@ class Bridge:
             self._save()
         if known.auto:
             self._steward(name, pr, known)
+
+    def _ledger(self, name: str, pr: dict) -> None:
+        """Write the agent's ledger line now that its pull request changed state. A failure is logged once: the line is written
+        again when the agent is stopped, which reads the pull request itself."""
+        try:
+            self.backend.ledger_record(name, pr)
+        except (OSError, ValueError, RuntimeError) as e:
+            self._ledger_trouble(f"record {name}", str(e))
+
+    def _ledger_trouble(self, what: str, why: str) -> None:
+        if self.ledger_failed.get(what) != why:
+            self.log(f"Ledger: could not {what}: {why}")
+        self.ledger_failed[what] = why
+
+    def _settle_ledger(self) -> None:
+        """Read again the pull request of the stopped agent, its ledger line still open or unread, that is the most overdue.
+
+        An agent forgotten with its pull request open is no longer followed by the topic code: this is how its merge reaches
+        the ledger. One reading per check, like `_follow_prs`.
+        """
+        try:
+            entries = self.backend.ledger_entries()
+        except (OSError, ValueError) as e:
+            self._ledger_trouble("read the ledger", str(e))
+            return
+        self.ledger_failed.pop("read the ledger", None)
+        now, due = self.clock(), []
+        for entry in ledger.pending(entries):
+            key = (entry["name"], entry["started_at"])
+            if (due_at := self.ledger_due.get(key, float("-inf"))) <= now:
+                due.append((due_at, key[0], entry))
+        if not due:
+            return
+        _, name, entry = min(due, key=lambda d: d[:2])
+        self.ledger_due[(name, entry["started_at"])] = now + LEDGER_POLL_SECONDS
+        try:
+            self.backend.ledger_settle(entry)
+        except (RuntimeError, ValueError, OSError) as e:
+            self._ledger_trouble(f"read {name}'s pull request", str(e))
+        else:
+            self.ledger_failed.pop(f"read {name}'s pull request", None)
+
+    def _post_digest(self, statuses: list[dict]) -> None:
+        """Post the weekly digest in the main thread, once per ISO week: from Monday 09:00 (Europe/Paris), or at the first check
+        after that, so a bot that was down on Monday posts it when it starts. The week is marked posted only once it is sent."""
+        if self.settings.chat_id is None:
+            return
+        now = self.wall()
+        key = ledger.digest_due(now, self.settings.digest)
+        if key is None:
+            return
+        try:
+            entries = self.backend.ledger_entries()
+        except (OSError, ValueError) as e:
+            if self.digest_failed != str(e):
+                self.digest_failed = str(e)
+                self.log(f"The weekly digest could not be built: {e}")
+                self.send(f"⚠ The weekly digest could not be built: {_clip(' '.join(str(e).split()), SUMMARY_MAX)}")
+            return
+        self.digest_failed = None
+        waiting = [
+            s["name"]
+            for s in statuses
+            if s["name"] != ORCHESTRATOR
+            and (s["state"] == "idle" or s.get("warning"))
+            and not getattr(self.settings.prs.get(s["name"]), "done", False)  # its pull request ended: nothing left to answer
+        ]
+        self.send(ledger.digest(entries, now, waiting), previews=False)
+        self.settings.digest = key
+        self._save()
 
     def _conflict_news(self, name: str, pr: dict, known: Shipped, offer: bool) -> None:
         """Say when the pull request starts to conflict with its base, and when it stops. Unknown says nothing."""

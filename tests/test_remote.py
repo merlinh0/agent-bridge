@@ -14,15 +14,18 @@ import threading
 import time
 import unicodedata
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-from agent_bridge import cli, inbox, remote, store, telegram
+from agent_bridge import cli, inbox, ledger, remote, store, telegram
 from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
 
 ME, STRANGER = 111, 999
+# The bot's wall clock, unless a test is about the weekly digest: Monday 7 December 2026, 08:00 in Paris, an hour before it is due.
+EARLY = datetime(2026, 12, 7, 8, 0, tzinfo=ledger.PARIS).timestamp
 
 # What `forge inbox apply <id>` does, as far as agent-bridge can tell: reads <id>.answer in $FAKE_FORGE_INBOX and writes <id>.result.
 # FAKE_FORGE_MODE: ok (the default), fail (exit 1, the result says why), crash (exit 3, a traceback), silent (exit 0, no result),
@@ -169,6 +172,10 @@ class FakeAgents:
         self.apply_timeout = 5.0  # seconds the bot waits for `forge inbox apply`
         self.running = inbox.running  # whether forge still applies an item: the real look at the process table, unless told
         self.applied: list[str] = []  # the ids `forge inbox apply` was run for
+        self.ledger_lines: list[dict] | Exception = []  # the agent ledger, or how reading it fails
+        self.ledger_recorded: list[tuple[str, dict]] = []  # (agent, its pull request) the bot asked to write
+        self.ledger_settled: list[str] = []  # the stopped agents whose pull request the bot asked to read again
+        self.ledger_settle_error: Exception | None = None
         self.item_ids = itertools.count(0xAB00000000000001)
         self.request_ids = itertools.count(0xAB000001)
 
@@ -187,6 +194,9 @@ class FakeAgents:
             screenshots_dir=lambda name: self.shots / name,
             confirm_dir=lambda: self.confirm,
             inbox_dir=lambda: self.inbox,
+            ledger_entries=self._ledger_entries,
+            ledger_record=lambda name, pr: self.ledger_recorded.append((name, pr)),
+            ledger_settle=self._ledger_settle,
             forge_apply=self._forge_apply,
             forge_running=lambda rid: self.running(rid),
             download=lambda path: self.downloaded.append(path) or b"OggS-audio",
@@ -201,6 +211,16 @@ class FakeAgents:
         if self.busy_after_message:
             self.states[name] = {**self.states[name], "state": "working"}
         return "typed into live session"
+
+    def _ledger_entries(self) -> list[dict]:
+        if isinstance(self.ledger_lines, Exception):
+            raise self.ledger_lines
+        return self.ledger_lines
+
+    def _ledger_settle(self, entry: dict) -> None:
+        if self.ledger_settle_error:
+            raise self.ledger_settle_error
+        self.ledger_settled.append(entry["name"])
 
     def _steward_repos(self) -> frozenset[str]:
         if isinstance(self.auto_repos, Exception):
@@ -318,8 +338,10 @@ def paired(settings: Path) -> Path:
     return settings
 
 
-def bridge(api: FakeApi, agents: FakeAgents, settings: Path, log: list[str] | None = None, clock=lambda: 0.0) -> Bridge:
-    b = Bridge(api, agents.backend(), settings, (log if log is not None else []).append, clock=clock)
+def bridge(
+    api: FakeApi, agents: FakeAgents, settings: Path, log: list[str] | None = None, clock=lambda: 0.0, wall=EARLY
+) -> Bridge:
+    b = Bridge(api, agents.backend(), settings, (log if log is not None else []).append, clock=clock, wall=wall)
     b.start()
     return b
 
@@ -350,6 +372,7 @@ def test_pairing_needs_the_printed_code_and_persists(api, agents, settings):
         "asked": [],
         "inbox": {},
         "applying": {},
+        "digest": "",
     }
     sent = api.sent()
     assert sent[:2] == [NOT_PAIRED, NOT_PAIRED] and sent[2].startswith("Paired.")
@@ -848,7 +871,7 @@ def test_button_still_runs_when_telegram_refuses_the_acknowledgement(api, agents
 
 def test_loop_survives_an_agent_check_failure(api, agents, settings, monkeypatch):
     log: list[str] = []
-    b = Bridge(api, agents.backend(), paired(settings), log.append)
+    b = Bridge(api, agents.backend(), paired(settings), log.append, wall=EARLY)
     calls = iter([[]])  # start() succeeds, then Tern is gone
 
     def statuses() -> list[dict]:
@@ -2225,8 +2248,10 @@ def test_asked_requests_are_saved_and_a_damaged_list_is_refused(settings):
             remote.Settings.load(settings)
 
 
-def test_the_bot_follows_a_desk_agent_the_server_started(state, fake_tern, api, settings):
+def test_the_bot_follows_a_desk_agent_the_server_started(state, fake_tern, api, settings, tmp_path, monkeypatch):
     from conftest import say
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))  # the live backend reads forge's inbox: never the user's own
 
     from agent_bridge import server, store
 
@@ -2236,7 +2261,7 @@ def test_the_bot_follows_a_desk_agent_the_server_started(state, fake_tern, api, 
     backend = remote.live_backend(
         ["agent-bridge", "serve"], lambda path: b"", lambda method, params, files: uploads.append(method)
     )
-    b = Bridge(api, backend, paired(settings), [].append)
+    b = Bridge(api, backend, paired(settings), [].append, wall=EARLY)
     b.start()
     say(agent, "user", text="What did support say today?")
     b.tick()
@@ -3729,3 +3754,161 @@ def test_the_posted_items_are_saved_and_a_damaged_list_is_refused(settings):
         settings.write_text(json.dumps({**base, "inbox": bad}))
         with pytest.raises(RuntimeError, match="unexpected values|is corrupt"):
             remote.Settings.load(settings)
+
+
+# ---------------------------------------------------------------- the ledger and the weekly digest
+
+
+MONDAY_9 = datetime(2026, 12, 14, 9, 0, tzinfo=ledger.PARIS).timestamp()  # ISO week 2026-W51; the week before is W50
+DAY = 86400.0
+
+
+def ledger_line(name: str, outcome: str = "merged", cost: float = 2.0, **fields) -> dict:
+    closed = datetime(2026, 12, 9, 12, 0, tzinfo=ledger.PARIS).timestamp()
+    return {
+        "name": name,
+        "started_at": closed - 3600,
+        "ended_at": closed,
+        "wall_seconds": 3600,
+        "cost_usd": cost,
+        "outcome": outcome,
+        "pr_closed_at": closed if outcome in ("merged", "closed") else None,
+        "fix": False,
+        **fields,
+    }
+
+
+def digests(api: FakeApi) -> list[str]:
+    return [text for text in api.sent() if text.startswith("📊")]
+
+
+def test_the_weekly_digest_is_posted_once_per_iso_week_in_the_main_thread(api, agents, settings):
+    wall = Clock()
+    wall.now = MONDAY_9 - 60
+    agents.set("fix-cache", "idle")
+    agents.set("orchestrator", "idle")
+    agents.set("busy", "working")
+    agents.ledger_lines = [ledger_line("a"), ledger_line("b", cost=4.0)]
+    b = bridge(api, agents, paired(settings), wall=wall)
+
+    b.tick()
+    assert digests(api) == []  # Monday, before 09:00
+
+    wall.now = MONDAY_9
+    b.tick()
+    b.tick()
+    wall.now += 2 * DAY
+    b.tick()
+
+    [text] = digests(api)
+    assert 6 <= len(text.splitlines()) <= 10
+    assert text.startswith("📊 Week 2026-W50") and "Merged PRs: 2" in text and "Cost per merged PR: $3.00" in text
+    assert "Waiting on you: fix-cache" in text  # not the orchestrator, not an agent at work
+    assert "message_thread_id" not in next(p for m, p in api.calls if m == "sendMessage" and p["text"] == text)
+
+    restarted = bridge(api, agents, settings, wall=wall)  # the bot restarts the same week: nothing is said again
+    restarted.tick()
+    assert len(digests(api)) == 1
+    wall.now = MONDAY_9 + 7 * DAY
+    restarted.tick()
+    assert len(digests(api)) == 2 and json.loads(settings.read_text())["digest"] == "2026-W52"
+
+
+def test_a_bot_that_was_down_on_monday_posts_the_digest_when_it_starts_that_week(api, agents, settings):
+    wall = Clock()
+    wall.now = MONDAY_9 + 3 * DAY + 5 * 3600  # Thursday afternoon
+    b = bridge(api, agents, paired(settings), wall=wall)
+
+    b.tick()
+
+    assert len(digests(api)) == 1
+
+
+def test_a_digest_that_could_not_be_sent_is_tried_again(api, agents, settings):
+    wall = Clock()
+    wall.now = MONDAY_9
+    b = bridge(api, agents, paired(settings), wall=wall)
+    api.failing = {"sendMessage"}
+
+    with pytest.raises(TelegramError):
+        b.tick()
+    api.failing = set()
+    b.tick()
+
+    assert len(digests(api)) == 1
+
+
+def test_an_unpaired_bot_does_not_use_up_the_week(api, agents, settings):
+    wall = Clock()
+    wall.now = MONDAY_9
+    b = bridge(api, agents, settings, wall=wall)  # nobody is paired: nowhere to post
+
+    b.tick()
+
+    assert digests(api) == [] and b.settings.digest == ""
+
+
+def test_a_ledger_that_cannot_be_read_is_said_once_and_the_digest_waits(api, agents, settings):
+    wall, log = Clock(), []
+    wall.now = MONDAY_9
+    agents.ledger_lines = ValueError("ledger.jsonl:3 is not a ledger line")
+    b = bridge(api, agents, paired(settings), log, wall=wall)
+
+    b.tick()
+    b.tick()
+
+    assert api.sent() == ["⚠ The weekly digest could not be built: ledger.jsonl:3 is not a ledger line"]
+    assert b.settings.digest == ""
+    agents.ledger_lines = [ledger_line("a")]
+    b.tick()
+    assert len(digests(api)) == 1
+
+
+def test_a_pull_request_that_opens_and_then_merges_is_written_to_the_ledger_each_time(api, agents, settings):
+    clock = Clock()
+    b = shipped_bridge(api, agents, settings, clock)
+    agents.prs["fix-cache"] = pull_request()
+    b.tick()
+    minute(b, clock)
+    opened = agents.prs["fix-cache"]
+    agents.prs["fix-cache"] = merged = pull_request(state="merged")
+    minute(b, clock)
+    minute(b, clock)
+
+    assert agents.ledger_recorded == [("fix-cache", opened), ("fix-cache", merged)]
+
+
+def test_a_ledger_that_cannot_be_written_does_not_stop_the_news_and_is_logged_once(api, agents, settings):
+    clock, log = Clock(), []
+    b = shipped_bridge(api, agents, settings, clock, log)
+    b.backend = dataclasses.replace(b.backend, ledger_record=_broken_record)
+    agents.prs["fix-cache"] = pull_request()
+    b.tick()
+    agents.prs["fix-cache"] = pull_request(state="merged")
+    minute(b, clock)
+
+    assert api.sent() == ["🔗 fix-cache: PR #123 (draft)", "🟣 PR #123 merged"]
+    assert [line for line in log if line.startswith("Ledger:")] == ["Ledger: could not record fix-cache: disk full"]
+
+
+def _broken_record(name: str, pr: dict) -> None:
+    raise OSError("disk full")
+
+
+def test_a_stopped_agents_open_pull_request_is_read_again_until_it_ends_and_a_failure_is_said_once(api, agents, settings):
+    clock, log = Clock(), []
+    agents.ledger_lines = [ledger_line("old", "shipped"), ledger_line("live", "shipped", ended_at=None), ledger_line("done")]
+    b = bridge(api, agents, paired(settings), log, clock)
+
+    b.tick()
+    b.tick()  # not due again yet
+    assert agents.ledger_settled == ["old"]
+    clock.now += remote.LEDGER_POLL_SECONDS
+    agents.ledger_settle_error = RuntimeError("gh: bad credentials")
+    b.tick()
+    clock.now += remote.LEDGER_POLL_SECONDS
+    b.tick()
+
+    assert [line for line in log if line.startswith("Ledger:")] == [
+        "Ledger: could not read old's pull request: gh: bad credentials"
+    ]

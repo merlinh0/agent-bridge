@@ -1,4 +1,4 @@
-"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | auto-approve | notify | telegram | voice`."""
+"""Command line: `agent-bridge serve | install | uninstall | doctor | models | status | diff | ledger | auto-approve | notify | telegram | voice`."""
 
 from __future__ import annotations
 
@@ -228,6 +228,16 @@ def cmd_diff(args: argparse.Namespace) -> None:
     print(agents.diff(store.load(args.name), args.path, args.stat))
 
 
+def cmd_ledger(args: argparse.Namespace) -> None:
+    """Cost, wall time and outcome of every agent the bridge ran, and the totals per merged pull request. Reads only."""
+    from . import ledger
+
+    since = ledger.parse_day(args.since) if args.since else None
+    until = ledger.parse_day(args.until) if args.until else None
+    chosen = ledger.select(ledger.load(), since, until)
+    print((ledger.render_json if args.format == "json" else ledger.render_md)(chosen, since, until))
+
+
 def cmd_auto_approve(args: argparse.Namespace) -> None:
     """The one switch no MCP tool can flip: whether agents may be started with auto_approve."""
     config = store.read_config()
@@ -370,6 +380,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("name")
     p.add_argument("path", nargs="?", help="only this file or directory")
     p.add_argument("--stat", action="store_true", help="only the per-file summary")
+    p = sub.add_parser("ledger", help="cost, time and outcome per agent and per merged pull request (reads only)")
+    p.add_argument("--since", metavar="DAY", help="first day counted, YYYY-MM-DD in Europe/Paris")
+    p.add_argument("--until", metavar="DAY", help="first day not counted, YYYY-MM-DD in Europe/Paris")
+    p.add_argument("--format", choices=["md", "json"], default="md")
     p = sub.add_parser("auto-approve", help="allow or refuse agents that run tools without asking (refused by default)")
     p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("notify", help="desktop notification when an omp session finishes its turn")
@@ -387,6 +401,7 @@ def main(argv: list[str] | None = None) -> None:
         "models": cmd_models,
         "status": cmd_status,
         "diff": cmd_diff,
+        "ledger": cmd_ledger,
         "auto-approve": cmd_auto_approve,
         "notify": cmd_notify,
         "telegram": cmd_telegram,

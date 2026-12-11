@@ -11,7 +11,7 @@ from agent_bridge import agents
 
 AGENT = {"name": "fix", "cwd": "/work/fix", "branch": "agent/fix"}
 LIST_FIELDS = (
-    "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt,"
+    "number,url,title,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt,"
     "headRefOid,baseRefName,mergeable,mergeStateStatus"
 )
 SHIPPED_AT = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc).timestamp()
@@ -52,6 +52,7 @@ def row(**fields) -> dict:
     return {
         "number": 7,
         "url": "https://github.com/acme/app/pull/7",
+        "title": "feat: add export",
         "state": "OPEN",
         "isDraft": True,
         "statusCheckRollup": [],
@@ -210,7 +211,9 @@ def test_an_open_pull_request_reports_its_checks_bugbots_comments_and_the_previe
     assert pr == {
         "number": 7,
         "url": "https://github.com/acme/app/pull/7",
+        "title": "feat: add export",
         "state": "open",
+        "closed_at": None,
         "draft": True,
         "checks": [
             {"name": "lint", "state": "success", "url": "https://ci/lint"},

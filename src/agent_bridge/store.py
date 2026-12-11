@@ -21,6 +21,8 @@ SCREENSHOTS = STATE / "screenshots"  # one directory per agent, outside its chec
 CONFIRM = STATE / "confirm"  # what desk agents ask the user on the phone (<id>.json, .answer, .result) and <agent>.ready
 CONFIRM_SECONDS = 1800  # how long a desk agent's call waits for Envoyer or Annuler before it is refused
 CONFIG = STATE / "config.json"
+LEDGER = STATE / "ledger.jsonl"  # one line per agent that ran: cost, time, outcome (ledger.py)
+LEDGER_LOCK = STATE / "ledger.lock"
 
 # Agent names become file names, directory names and git branch names.
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")

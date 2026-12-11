@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bridge import accounts, checkouts, server, store, tern
+from agent_bridge import accounts, agents, checkouts, server, store, tern
 from agent_bridge.models import Models
 
 CATALOG = [
@@ -71,12 +71,17 @@ def state(tmp_path, monkeypatch):
         ("SCREENSHOTS", root / "screenshots"),
         ("CONFIRM", root / "confirm"),
         ("CONFIG", root / "config.json"),
+        ("LEDGER", root / "ledger.jsonl"),
+        ("LEDGER_LOCK", root / "ledger.lock"),
     ):
         monkeypatch.setattr(store, name, value)
     monkeypatch.setattr(server, "models", Models())
     monkeypatch.setattr(Models, "catalog", lambda self, refresh=False: CATALOG)
     monkeypatch.setattr(Models, "omp_roles", lambda self: {})  # never the developer's own omp config
     monkeypatch.setattr(accounts, "account_for", lambda repo: None)  # nor their git identity or gh logins
+    monkeypatch.setattr(
+        agents, "_gh", lambda *args, **kw: (_ for _ in ()).throw(RuntimeError("no gh in tests"))
+    )  # never the real one
     monkeypatch.setattr(server, "RESTART_GRACE_SECONDS", 0)
     monkeypatch.setattr(server, "GATE_READY_SECONDS", 0.3)  # a desk agent's gate says it has loaded at once, or never
     monkeypatch.setattr(server, "GATE_POLL_SECONDS", 0.01)

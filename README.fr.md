@@ -234,6 +234,19 @@ Sécurité :
 - `auto_approve` ne s'active toujours que depuis le terminal.
 - Les messages texte et vocaux sont pris en charge ; les autres médias reçoivent une courte explication.
 
+## Registre des agents et résumé hebdomadaire
+
+Chaque agent lancé par le pont a une ligne dans `~/.agent-bridge/ledger.jsonl`, écrite quand il est arrêté ou oublié (`stop_agent`, sessions adoptées comprises : la ligne passe avant la suppression de ses fichiers de session et de son enregistrement) et à nouveau quand sa pull request s'ouvre, est fusionnée ou fermée. Une ligne contient le nom de l'agent, son dépôt, sa branche, son moteur, ses modèles, son début et sa fin, les secondes écoulées, le coût (USD) et les tokens lus dans ses fichiers de session omp (sous-agents et appels annexes compris), et l'issue : `merged` ou `closed` (sa pull request), `shipped` (pull request ouverte), `abandoned` (aucune pull request), `desk`, ou `unknown` (gh n'a pas pu être lu ; le bot le relit). Le numéro, l'URL et le titre de la pull request sont gardés, et `fix` vaut vrai quand le titre commence par `fix` (`fix:`, `fix(scope):`). Réécrire un agent remplace sa ligne. Pour un agent arrêté dont la pull request est encore ouverte, le bot la relit toutes les 30 minutes jusqu'à sa fin. Les transcriptions de Claude Code n'ont pas de coût : ces agents affichent `n/a`, pas `$0`.
+
+```sh
+agent-bridge ledger --since 2026-12-01            # Markdown : par agent, par PR fusionnée, totaux
+agent-bridge ledger --since 2026-12-01 --until 2026-12-08 --format json
+```
+
+La commande ne fait que lire. Les jours sont ceux d'Europe/Paris et la fenêtre est `[since, until)` ; un agent compte le jour où sa pull request a été fusionnée ou fermée, sinon le jour de son dernier arrêt. Totaux : dépense, pull requests fusionnées, **coût par PR fusionnée** (toute la dépense de la fenêtre, agents abandonnés compris, divisée par les PR fusionnées), la **part des PR fusionnées dont le titre commence par fix**, et les agents abandonnés.
+
+Le bot poste un résumé une fois par semaine ISO dans le fil principal : à partir du lundi 9 h (Europe/Paris), à sa première vérification, ou au premier démarrage plus tard dans la semaine s'il était arrêté (la semaine est retenue dans `telegram.json`). Il couvre la dernière semaine complète face à la précédente : PR fusionnées, coût par PR fusionnée, part de fix, dépense, les trois agents les plus coûteux et les agents qui t'attendent (inactifs ou bloqués). Si le registre est illisible, le bot le dit une fois et réessaie à la vérification suivante. Le registre est écrit par le serveur MCP et par le bot ; le lire n'a pas besoin du bot.
+
 ## FAQ
 
 **Comment faire tourner plusieurs agents en parallèle sans conflit ?** Une copie du dépôt et une branche par agent. Tu fusionnes les branches que tu acceptes, puis tu appelles `stop_agent(cleanup=True)`. Avec ovnfs, les commits d'un agent restent dans sa copie jusqu'à ce que tu les ramènes avec `ovnfs apply agent-bridge-<nom> --branch agent/<nom>` (`get_agent` donne la commande exacte).

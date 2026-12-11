@@ -197,7 +197,8 @@ def _gh_list(cwd: str, endpoint: str, account: str | None) -> list[dict]:
 def pr_status(t: dict) -> dict | None:
     """The pull request of an agent's branch, read with gh in its checkout; None until there is one.
 
-    {"number", "url", "state": open | merged | closed, "draft",
+    {"number", "url", "title", "state": open | merged | closed, "draft",
+     "closed_at": when it merged or closed, as GitHub writes it (ISO 8601), None while open,
      "checks": [{"name", "state": pending | success | failure, "url"}],
      "preview": the preview deployment's https URL, or None,
      "comments": [{"id", "path", "line", "body", "url", "reviewer", "severity"}],  AI reviewers' inline comments
@@ -215,7 +216,7 @@ def pr_status(t: dict) -> dict | None:
         return None  # no branch, no pull request: a desk agent, or a session outside git
     cwd, account = t["cwd"], t.get("github_account")
     fields = (
-        "number,url,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt,"
+        "number,url,title,state,isDraft,statusCheckRollup,isCrossRepository,closedAt,createdAt,"
         "headRefOid,baseRefName,mergeable,mergeStateStatus"
     )
     try:
@@ -233,7 +234,9 @@ def pr_status(t: dict) -> dict | None:
         pr = {
             "number": raw["number"],
             "url": raw["url"],
+            "title": raw.get("title") or "",
             "state": state,
+            "closed_at": raw.get("closedAt"),
             "draft": bool(raw.get("isDraft")),
             "checks": _checks(raw.get("statusCheckRollup") or []),
             "preview": None,

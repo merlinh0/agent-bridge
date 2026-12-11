@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from conftest import git, say
 
-from agent_bridge import orchestrator, server, store, tern
+from agent_bridge import agents, ledger, orchestrator, server, store, tern
 from agent_bridge import transcripts as tr
 from agent_bridge.models import Models
 
@@ -431,6 +431,51 @@ def test_a_tampered_record_cannot_point_cleanup_at_another_directory(state, repo
     store.save(agent)
     server.stop_agent("fix", cleanup=True, force=True)
     assert (precious / "file").exists()
+
+
+# ---------------------------------------------------------------- the ledger
+
+
+def spend(agent: dict, total: float) -> None:
+    entry = {"type": "message", "id": "a", "message": {"role": "assistant", "usage": {"cost": {"total": total}}}}
+    path = Path(agent["session_dir"]) / "spend.jsonl"
+    path.write_text(json.dumps(entry) + "\n")
+
+
+def test_stopping_an_agent_writes_its_ledger_line_before_cleanup_deletes_its_sessions(state, repo, fake_tern, monkeypatch):
+    merged = {"number": 4, "url": "https://github.com/acme/app/pull/4", "title": "fix: x", "state": "merged", "closed_at": None}
+    monkeypatch.setattr(agents, "pr_status", lambda t: merged)
+    agent = start(repo, name="fix")
+    spend(agent, 1.25)
+
+    server.stop_agent("fix")  # its tab is closed, its record stays
+    [stopped] = ledger.load()
+    server.stop_agent("fix", cleanup=True, force=True)  # the session files go, the line stays: one line per agent
+
+    [forgotten] = ledger.load()
+    assert store.all_tasks() == [] and not Path(agent["session_dir"]).exists()
+    assert (stopped["name"], stopped["outcome"], stopped["fix"]) == ("fix", "merged", True)
+    assert forgotten["cost_usd"] == 1.25 and forgotten["wall_seconds"] is not None
+
+
+def test_a_cleanup_that_is_refused_writes_nothing(state, repo, fake_tern):
+    agent = start(repo, name="fix")
+    unsaved("committed", Path(agent["cwd"]))
+
+    with pytest.raises(RuntimeError, match="refusing cleanup"):
+        server.stop_agent("fix", cleanup=True)
+
+    assert ledger.load() == []
+
+
+def test_forgetting_an_adopted_session_writes_its_ledger_line(adopted, fake_tern):
+    agent, _ = adopted
+
+    server.stop_agent(agent["name"])
+
+    assert [(e["name"], e["engine"], e["outcome"]) for e in ledger.load()] == [
+        (agent["name"], "omp", "unknown")
+    ]  # no gh in tests
 
 
 # ---------------------------------------------------------------- terminal input

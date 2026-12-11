@@ -25,7 +25,7 @@ from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import accounts, agents, checkouts, proc, store, tern, transcripts
+from . import accounts, agents, checkouts, ledger, proc, store, tern, transcripts
 from . import catalog as cat
 from .models import OMP, Models
 
@@ -947,6 +947,7 @@ def stop_agent(name: str, cleanup: bool = False, force: bool = False) -> dict:
     """
     t = store.load(name)
     if t.get("adopted"):
+        ledger.record(t, ended=True)  # before the record goes: the ledger keeps what the agent cost and how it ended
         store.forget(name)
         return {"name": name, "forgotten": True, "tab": "left open"}
     owned = _owned_copy(t)
@@ -963,6 +964,7 @@ def stop_agent(name: str, cleanup: bool = False, force: bool = False) -> dict:
         result["tab"] = "closed"
     if _is_desk(t):
         store.ready_file(name).unlink(missing_ok=True)  # the session is over, whatever its gate had time to remove
+    ledger.record(t, ended=True)  # before cleanup deletes the session files its cost is read from
     if not cleanup:
         return result
     if owned:

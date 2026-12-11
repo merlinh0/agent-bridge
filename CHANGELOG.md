@@ -103,3 +103,12 @@
   forge running, which the next one finds with `pgrep` and waits for instead of starting a second apply. An applied item shows its outcome again, an answered but unapplied one keeps its buttons for a retry, and items are read
   as untrusted files (exact names, no links, bounded sizes, every field checked). Posted items are kept in `telegram.json` until
   forge prunes them. `agent-bridge doctor` reports whether forge is found; `AGENT_BRIDGE_FORGE` points at it.
+- Agent ledger: one JSON line per agent in `~/.agent-bridge/ledger.jsonl` (cost and tokens from its omp session files,
+  subagents and side calls included, wall time, models, outcome `merged` / `closed` / `shipped` / `abandoned` / `desk` /
+  `unknown`, pull request number, URL, title and `fix`), written when an agent is stopped or forgotten and when its pull
+  request changes state, and kept up to date by the bot for stopped agents whose pull request is still open.
+  `agent-bridge ledger [--since DAY] [--until DAY] [--format md|json]` prints per-agent and per-merged-PR cost and time,
+  cost per merged PR, the fix share of merged PRs and the agents abandoned (Europe/Paris days, `[since, until)`).
+- Telegram: a weekly digest in the main thread, once per ISO week (Monday from 09:00 Europe/Paris, or the first start that
+  week): merged PRs, cost per merged PR against the week before, fix share, the three costliest agents, agents waiting
+  on you. `pr_status` now also returns the pull request's `title` and `closed_at`.

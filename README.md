@@ -246,6 +246,19 @@ Security:
 - `auto_approve` keeps its terminal-only switch.
 - Text and voice messages are supported; other media get a short explanation.
 
+## Agent ledger and weekly digest
+
+Every agent the bridge runs gets one line in `~/.agent-bridge/ledger.jsonl`, written when it is stopped or forgotten (`stop_agent`, adopted sessions included: the line comes before its session files and record go) and again when its pull request opens, merges or closes. A line holds the agent's name, repository, branch, engine, models, start and end, wall seconds, and what its omp session files record as cost (USD) and tokens, subagents and side calls included, plus the outcome: `merged` or `closed` (its pull request), `shipped` (pull request open), `abandoned` (no pull request), `desk`, or `unknown` (gh could not be read; the bot reads it again). The pull request's number, URL and title are kept, and `fix` is true when the title starts with `fix` (`fix:`, `fix(scope):`). Writing an agent again replaces its line. A stopped agent whose pull request is still open is read again by the bot every 30 minutes until it ends. Claude Code transcripts carry no cost: those agents show `n/a`, not `$0`.
+
+```sh
+agent-bridge ledger --since 2026-12-01            # Markdown: per agent, per merged PR, totals
+agent-bridge ledger --since 2026-12-01 --until 2026-12-08 --format json
+```
+
+It reads only. Days are Europe/Paris and the window is `[since, until)`; an agent counts on the day its pull request merged or closed, else on the day it was last stopped. Totals: spend, merged pull requests, **cost per merged PR** (all spend in the window, abandoned agents included, over the merged pull requests), the **share of merged PRs titled fix**, and the agents abandoned.
+
+The bot posts a digest once per ISO week in the main thread: from Monday 09:00 Europe/Paris, at its first check, or at the first start later that week if it was down (the week is remembered in `telegram.json`). It covers the last full week against the one before: merged PRs, cost per merged PR, fix share, spend, the three costliest agents, and the agents waiting on you (idle or stalled). If the ledger cannot be read the bot says so once and tries again at the next check. The ledger is written by the MCP server and the bot, with no bot needed to read it.
+
 ## Configuration
 
 | Environment variable | Default |
