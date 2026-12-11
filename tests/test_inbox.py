@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -263,6 +264,27 @@ def test_apply_stops_a_forge_that_takes_too_long_with_everything_it_started(tmp_
     assert time.monotonic() - started < 10  # not the minute the script sleeps for
     child = int((tmp_path / "child").read_text())
     for _ in range(50):  # the child of the script went with it
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the child of forge is still running")
+
+
+def test_apply_stops_forge_and_what_it_started_when_told_to(tmp_path):
+    forge = script(tmp_path, f'sleep 60 & echo $! > "{tmp_path}/child"; sleep 60')
+    cancel = threading.Event()
+    threading.Timer(1.0, cancel.set).start()
+    started = time.monotonic()
+
+    with pytest.raises(RuntimeError, match="stopped because the bot is stopping"):
+        inbox.apply(RID, forge=forge, cwd=tmp_path, timeout=60, cancel=cancel)
+
+    assert time.monotonic() - started < 10  # not the minute that forge sleeps for, nor the timeout
+    child = int((tmp_path / "child").read_text())
+    for _ in range(50):
         try:
             os.kill(child, 0)
         except ProcessLookupError:

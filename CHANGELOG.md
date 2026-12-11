@@ -96,8 +96,9 @@
   `~/.local/state/forge`: where forge writes it) are posted once each in a `forge` topic, the title in bold (an entity,
   never markup) and the body as plain text, hidden characters shown as `⟨U+XXXX⟩`, links not previewed, with **Approve** and
   **Reject** when the item has actions. A tap checks the item is what was shown (a rewritten one is posted again and nothing is
-  applied), writes `<id>.answer`, runs `forge inbox apply <id>` from the home directory (10 minutes at most, then it is stopped
-  with what it started) and edits the message with ✅ / 🚫 and forge's message, or ⚠ with its message, exit code and last stderr
-  line. An applied item shows its outcome again, an answered but unapplied one keeps its buttons for a retry, and items are read
+  applied), writes `<id>.answer`, runs `forge inbox apply <id>` from the home directory in the background (the message says ⏳ applying… and the bot keeps
+  answering; one apply per item, 10 minutes at most, then it is stopped with what it started) and edits the message with ✅ / 🚫
+  and forge's message, or ⚠ with its message, exit code and last stderr line. A bot restarted meanwhile shows forge's result if
+  it wrote one, else ⚠ with how to retry, and the buttons come back. An applied item shows its outcome again, an answered but unapplied one keeps its buttons for a retry, and items are read
   as untrusted files (exact names, no links, bounded sizes, every field checked). Posted items are kept in `telegram.json` until
   forge prunes them. `agent-bridge doctor` reports whether forge is found; `AGENT_BRIDGE_FORGE` points at it.

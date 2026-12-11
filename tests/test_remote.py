@@ -8,6 +8,7 @@ import json
 import os
 import re
 import struct
+import threading
 import time
 import unicodedata
 from collections.abc import Mapping
@@ -39,6 +40,7 @@ case ${FAKE_FORGE_MODE:-ok} in
   soft) result false "nothing was changed: the profile moved" ;;
   odd) result true "added"; exit 1 ;;
   hang) sleep 30 & sleep 30 ;;
+  gate) echo $$ > "$dir/$id.pid"; while [ ! -e "$dir/gate" ]; do sleep 0.05; done; result true "added after the gate" ;;
   long) result true "$(head -c 400 /dev/zero | tr '\\0' x)" ;;
   longfail) result false "$(head -c 400 /dev/zero | tr '\\0' x)"; echo "forge: error: $(head -c 600 /dev/zero | tr '\\0' y)" >&2; exit 1 ;;
 esac
@@ -213,7 +215,7 @@ class FakeAgents:
         (self.inbox / f"{rid}.json").write_text(json.dumps(item))
         return rid
 
-    def _forge_apply(self, rid: str) -> tuple[int, str]:
+    def _forge_apply(self, rid: str, cancel: threading.Event) -> tuple[int, str]:
         """`forge inbox apply`, run for real: the fake forge script, in the home directory the bot would use."""
         script = self.shots.parent / "bin" / "forge"
         if not script.exists():
@@ -223,7 +225,7 @@ class FakeAgents:
         self.home.mkdir(exist_ok=True)
         env = {**os.environ, "FAKE_FORGE_INBOX": str(self.inbox), "FAKE_FORGE_MODE": self.forge_mode}
         self.applied.append(rid)
-        return inbox.apply(rid, forge=str(script), cwd=self.home, env=env, timeout=self.apply_timeout)
+        return inbox.apply(rid, forge=str(script), cwd=self.home, env=env, timeout=self.apply_timeout, cancel=cancel)
 
     def _ship(self, name: str) -> str:
         if self.ship_error:
@@ -331,6 +333,7 @@ def test_pairing_needs_the_printed_code_and_persists(api, agents, settings):
         "shots": {},
         "asked": [],
         "inbox": {},
+        "applying": {},
     }
     sent = api.sent()
     assert sent[:2] == [NOT_PAIRED, NOT_PAIRED] and sent[2].startswith("Paired.")
@@ -1708,8 +1711,11 @@ def tap(
     text: str | None = None,
     sender: int = ME,
     update_id: int = 900,
+    settled: bool = True,
 ) -> None:
-    """The user presses a button of the bot's latest message (or of `message_id`, as it read when the button was drawn)."""
+    """The user presses a button of the bot's latest message (or of `message_id`, as it read when the button was drawn).
+
+    forge applies an answer off the poll loop: unless `settled` is False, the test waits for it and lets the bot notice it ended."""
     message_id = message_id or api.last_message()
     update = callback_update(update_id, data, message_id=message_id)
     update["callback_query"]["message"]["text"] = api.messages[message_id] if text is None else text
@@ -1719,6 +1725,18 @@ def tap(
         update["callback_query"]["message"]["entities"] = api.entities[message_id]
     update["callback_query"]["from"] = {"id": sender}
     receive(b, api, update)
+    if settled:
+        settle(b)
+
+
+def settle(b: Bridge) -> None:
+    """Wait for the forge applies in flight, then let the bot notice that they ended."""
+    running = list(b.applying.values())
+    for run in running:
+        run.thread.join(15)
+        assert not run.thread.is_alive(), "forge did not end"
+    if running:
+        b.tick()
 
 
 def desk_bridge(api, agents, settings, log=None, **fields) -> Bridge:
@@ -3134,7 +3152,7 @@ def test_forge_missing_is_said_and_the_answer_is_kept(api, agents, settings):
     b = forge_bridge(api, agents, settings)
     rid, posted, _text = posted_item(b, api, agents)
 
-    def missing(_: str) -> tuple[int, str]:
+    def missing(_: str, cancel: threading.Event) -> tuple[int, str]:
         raise RuntimeError("forge was not found on PATH: install it (github.com/merlinh0/forge) or set AGENT_BRIDGE_FORGE")
 
     b.backend = dataclasses.replace(b.backend, forge_apply=missing)
@@ -3234,6 +3252,136 @@ def test_an_answer_that_is_a_link_is_refused(api, agents, settings, tmp_path):
     )
 
 
+def test_forge_applies_off_the_poll_loop_so_that_the_bot_keeps_answering(api, agents, settings):
+    agents.forge_mode = "gate"  # forge waits for the test to open the gate: it is running while the bot handles other updates
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+
+    tap(b, api, f"approve:{rid}", settled=False)
+
+    assert api.messages[posted] == f"{text}\n\n⏳ applying…" and posted not in api.markups
+    assert (agents.inbox / f"{rid}.answer").read_text() == "approve" and not (agents.inbox / f"{rid}.result").exists()
+    assert json.loads(settings.read_text())["applying"][rid] | {"entities": []} == {
+        "action": "approve",
+        "message_id": posted,
+        "text": text,
+        "entities": [],
+    }
+    sent = len(api.sent())
+    receive(b, api, text_update(next(fresh_update), "/status"))  # another update, handled while forge still waits
+    assert len(api.sent()) > sent and not (agents.inbox / f"{rid}.result").exists()
+
+    tap(b, api, f"approve:{rid}", posted, text=text, update_id=next(fresh_update), settled=False)  # a button of an older copy
+    assert api.sent()[-1] == "⚠ forge is still applying this item: its message shows how that ends." and agents.applied == [rid]
+
+    (agents.inbox / "gate").write_text("")
+    settle(b)
+
+    assert api.messages[posted] == f"{text}\n\n✅ added after the gate" and agents.applied == [rid]
+    assert json.loads(settings.read_text())["applying"] == {} and b.applying == {}
+
+
+def test_the_long_poll_is_short_while_forge_applies_so_that_its_end_is_noticed_soon(api, agents, settings):
+    agents.forge_mode = "gate"
+    b = forge_bridge(api, agents, settings)
+    rid, _posted, _text = posted_item(b, api, agents)
+    waited = lambda: [p["timeout"] for method, p in api.calls if method == "getUpdates"][-1]
+
+    b.poll()
+    assert waited() == remote.POLL_SECONDS
+    tap(b, api, f"approve:{rid}", settled=False)
+    b.poll()
+    assert waited() == remote.APPLYING_POLL_SECONDS
+
+    (agents.inbox / "gate").write_text("")
+    settle(b)
+    b.poll()
+    assert waited() == remote.POLL_SECONDS
+
+
+def test_a_restarted_bot_shows_what_forge_left_for_an_answer_it_was_applying(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    tap(b, api, f"approve:{rid}", settled=False)
+    for run in b.applying.values():
+        run.thread.join(15)  # forge ended, and the bot was stopped before it noticed
+    assert api.messages[posted].endswith("⏳ applying…") and rid in json.loads(settings.read_text())["applying"]
+
+    again = bridge(api, agents, settings)
+
+    assert api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+    assert json.loads(settings.read_text())["applying"] == {} and again.applying == {}
+
+
+def test_a_restarted_bot_says_the_apply_was_stopped_and_gives_the_buttons_back(api, agents, settings, monkeypatch):
+    agents.forge_mode = "gate"
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+    tap(b, api, f"approve:{rid}", settled=False)
+    pidfile = agents.inbox / f"{rid}.pid"
+    for _ in range(100):
+        if pidfile.exists():
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("forge did not start")
+
+    def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(b, "poll", interrupted)
+    started = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        b.run_forever()  # Ctrl-C: forge is stopped with the bot
+    assert time.monotonic() - started < 10 and not (agents.inbox / f"{rid}.result").exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)  # forge is gone
+    assert api.messages[posted].endswith("⏳ applying…")  # nobody was left to edit it
+
+    agents.forge_mode = "ok"
+    again = bridge(api, agents, settings)
+
+    assert api.messages[posted] == text and posted in api.markups
+    assert api.sent()[-1] == "⚠ the bot was stopped while forge was applying it. Your answer is kept: tap Approve again to retry."
+    assert json.loads(settings.read_text())["applying"] == {}
+    tap(again, api, f"approve:{rid}", posted, update_id=next(fresh_update))
+    assert agents.applied == [rid, rid] and api.messages[posted] == f"{text}\n\n✅ added to checklist.yml in the profile"
+
+
+def test_a_bug_in_the_apply_is_said_and_never_leaves_the_message_applying(api, agents, settings):
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents)
+
+    def broken(_rid: str, _cancel: threading.Event) -> tuple[int, str]:
+        raise ValueError("boom")
+
+    b.backend = dataclasses.replace(b.backend, forge_apply=broken)
+    tap(b, api, f"approve:{rid}")
+
+    assert api.sent()[-1] == "⚠ ValueError: boom. Your answer is kept: tap Approve again to retry."
+    assert api.messages[posted] == text and posted in api.markups and b.applying == {}
+
+
+def test_a_damaged_record_of_an_apply_is_refused(settings):
+    rid = "ab00000000000001"
+    base = {"user_id": ME, "chat_id": ME, "offset": 3}
+    good = {"action": "approve", "message_id": 7, "text": "Title", "entities": [{"type": "bold", "offset": 0, "length": 5}]}
+    settings.write_text(json.dumps({**base, "applying": {rid: good}}))
+    assert remote.Settings.load(settings).applying == {rid: good}
+
+    for damaged in (
+        {rid: {**good, "action": "maybe"}},
+        {rid: {**good, "message_id": "7"}},
+        {rid: {**good, "entities": [{"type": "italic", "offset": 0, "length": 5}]}},
+        {rid: {**good, "extra": 1}},
+        {"not-an-id": good},
+        [good],
+    ):
+        settings.write_text(json.dumps({**base, "applying": damaged}))
+        with pytest.raises(RuntimeError, match="unexpected values"):
+            remote.Settings.load(settings)
+
+
 def test_the_live_backend_looks_in_forges_state_directory_and_runs_forge_from_the_home_directory(tmp_path, monkeypatch):
     home, state, bin_dir = tmp_path / "home", tmp_path / "xdg", tmp_path / "bin"
     inbox_dir = state / "forge" / "inbox"
@@ -3255,7 +3403,7 @@ def test_the_live_backend_looks_in_forges_state_directory_and_runs_forge_from_th
     (inbox_dir / f"{rid}.answer").write_text("approve")
 
     assert backend.inbox_dir() == inbox_dir
-    assert backend.forge_apply(rid) == (0, "")
+    assert backend.forge_apply(rid, threading.Event()) == (0, "")
     assert Path((inbox_dir / f"{rid}.cwd").read_text().strip()).resolve() == home.resolve()
 
 

@@ -34,9 +34,11 @@ import contextlib
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
 import stat
+import threading
 import time
 import unicodedata
 from collections.abc import Callable
@@ -104,6 +106,7 @@ FORGE_TOPIC = "@forge"  # the topic of forge's inbox: a name that no agent can h
 TOPIC_TITLES = {FORGE_TOPIC: "forge"}  # what Telegram calls a topic that is not an agent's
 INBOX_PART_MAX = 3600  # one message of a forge item: leaves room under Telegram's limit for the line that an answer adds
 RESULT_MAX = 400  # characters of forge's one-line message that the phone shows: forge cuts its messages there
+APPLYING_POLL_SECONDS = 2  # long-poll length while forge applies an answer: how soon its end is noticed (unmeasured)
 
 COMMANDS = [
     ("status", "Every agent and its state"),
@@ -128,7 +131,7 @@ In an agent's topic, /report, /diff, /screen and /ship need no agent name.
 
 Messages are one line: when an agent finishes you get ✅ name: summary · files changed, with buttons for Report, Diff, Screen and Ship, then the screenshots it took. Once shipped, its topic follows the pull request: opened, preview ready, conflicts with the base (Merge base has the agent merge it in), CI green or red, AI review comments (Fix has the agent address them), merged. For a repository you list as steward_auto, an Auto button has the agent take those on without a tap: three tries each, then it asks you. Long orchestrator replies are cut: tap More for the rest.
 A desk agent (Slack, Linear, HubSpot, the web: ask the orchestrator) reads freely; before it sends or changes anything, or reads a web address, you get the whole call in its topic, with Envoyer and Annuler buttons. Nothing leaves until you tap Envoyer; a call too large to review on a phone can only be cancelled. The message then says ✅ Approuvé, and ✅ Envoyé or ⚠ Échec once the call has ended.
-forge's proposals and reports arrive in the forge topic: Approve or Reject runs `forge inbox apply` on the Mac, which can take up to 10 minutes, and the bot answers nothing else until it is done.
+forge's proposals and reports arrive in the forge topic: Approve or Reject runs `forge inbox apply` on the Mac, which can take up to 10 minutes: the message says ⏳ applying… and then how it ended, and the bot answers everything else meanwhile.
 Voice notes work too: they are transcribed on the Mac. 👀 on your message means it was delivered."""
 
 NOT_PAIRED = "This bot is not paired yet. Send the 6-digit code shown in the terminal where `agent-bridge telegram` runs."
@@ -151,7 +154,8 @@ class Backend:
     screenshots_dir: Callable[[str], Path]  # where the agent saves its screenshots
     confirm_dir: Callable[[], Path]  # where desk agents' gates leave their requests, and where the answers go
     inbox_dir: Callable[[], Path]  # forge's inbox: where its items are and where the answers go
-    forge_apply: Callable[[str], tuple[int, str]]  # `forge inbox apply <id>`: (exit code, last stderr line); RuntimeError
+    # `forge inbox apply <id>`, run in a thread and stopped when the event is set: (exit code, last stderr line); RuntimeError
+    forge_apply: Callable[[str, threading.Event], tuple[int, str]]
     download: Callable[[str], bytes]  # a Telegram file path → its bytes
     upload: Uploader  # sendPhoto / sendMediaGroup with their files, as multipart
     transcribe: Callable[[bytes], str]  # a voice note → text; raises RuntimeError naming what is missing
@@ -181,7 +185,7 @@ def live_backend(server_command: list[str], download: Callable[[str], bytes], up
         screenshots_dir=store.screenshots_dir,
         confirm_dir=lambda: store.CONFIRM,
         inbox_dir=lambda: inbox.directory(os.environ, Path.home()),
-        forge_apply=inbox.apply,
+        forge_apply=lambda rid, cancel: inbox.apply(rid, cancel=cancel),
         download=download,
         upload=upload,
         transcribe=transcribe,
@@ -190,6 +194,39 @@ def live_backend(server_command: list[str], download: Callable[[str], bytes], up
 
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _bold(entities: object) -> list[dict]:
+    """The bold entities among `entities`, as Telegram takes them back."""
+    if not isinstance(entities, list):
+        return []
+    return [
+        {"type": "bold", "offset": e["offset"], "length": e["length"]}
+        for e in entities
+        if isinstance(e, dict) and e.get("type") == "bold" and _is_int(e.get("offset")) and _is_int(e.get("length"))
+    ]
+
+
+def _applying_valid(value: object) -> bool:
+    """A forge answer being applied, as telegram.json keeps it: the answer and the message it was given on."""
+    return (
+        isinstance(value, dict)
+        and set(value) == {"action", "message_id", "text", "entities"}
+        and value["action"] in inbox.ACTIONS
+        and _is_int(value["message_id"])
+        and isinstance(value["text"], str)
+        and isinstance(value["entities"], list)
+        and _bold(value["entities"]) == value["entities"]
+    )
+
+
+@dataclass
+class Run:
+    """`forge inbox apply` running in a thread of this process."""
+
+    thread: threading.Thread
+    cancel: threading.Event  # set when the bot stops: forge is stopped with it
+    action: str  # what was answered
 
 
 @dataclass
@@ -241,6 +278,8 @@ class Settings:
     shots: dict[str, int] = field(default_factory=dict)  # agent name → modification time (ns) of the newest screenshot sent
     asked: list[str] = field(default_factory=list)  # ids of the confirmation requests already posted and not answered yet
     inbox: dict[str, str] = field(default_factory=dict)  # forge items posted: id → digest of the file as it was posted
+    # forge answers being applied: id → the answer and the message it was given on, as it was before "⏳ applying…" went on it
+    applying: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> Settings:
@@ -252,6 +291,7 @@ class Settings:
             settings.shots = data.get("shots", {})
             settings.asked = data.get("asked", [])
             settings.inbox = data.get("inbox", {})
+            settings.applying = data.get("applying", {})
             settings.prs = {name: Shipped(**fields) for name, fields in data.get("prs", {}).items()}
         except (ValueError, AttributeError, TypeError) as e:
             raise RuntimeError(f"{path} is corrupt ({e}); delete it and pair again") from e
@@ -267,6 +307,8 @@ class Settings:
             or not all(isinstance(i, str) for i in settings.asked)
             or not isinstance(settings.inbox, dict)
             or not all(isinstance(k, str) and inbox.ID.fullmatch(k) and isinstance(v, str) for k, v in settings.inbox.items())
+            or not isinstance(settings.applying, dict)
+            or not all(isinstance(k, str) and inbox.ID.fullmatch(k) and _applying_valid(v) for k, v in settings.applying.items())
         ):
             raise RuntimeError(f"{path} has unexpected values; delete it and pair again")
         return settings
@@ -277,6 +319,7 @@ class Settings:
         data["shots"] = self.shots
         data["asked"] = self.asked
         data["inbox"] = self.inbox
+        data["applying"] = self.applying
         store.write_json(path, data)
 
 
@@ -306,6 +349,8 @@ class Bridge:
         self.auto_failed: dict[str, str] = {}  # agent name → why Auto could not hand it something over: said once per reason
         self.inbox_failed: str | None = None  # why forge's inbox could not be read: logged once
         self.inbox_bad: dict[str, str] = {}  # item id → why it cannot be shown: said once per reason
+        self.applying: dict[str, Run] = {}  # forge answers that a thread of this process is applying: item id → it
+        self.finished: queue.SimpleQueue[tuple[str, int | None, str, str]] = queue.SimpleQueue()  # (id, exit code, stderr, error)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -330,27 +375,33 @@ class Bridge:
             self.seen[status["name"]] = status["state"]
             if status.get("warning"):
                 self.warned.add(status["name"])
+        self._recover_applies()
 
     def run_forever(self) -> None:
         self.start()
         self.log("Listening. Stop with Ctrl-C.")
-        while True:
-            try:
-                self.poll()
-                self.tick()
-            except TelegramError as e:
-                if e.status in FATAL_STATUSES:
-                    raise
-                self._pause(str(e))
-            except (RuntimeError, ValueError, OSError) as e:
-                # Tern restarting or an unreadable agent record must not take the phone's only link down.
-                self._pause(f"checking the agents failed: {e}")
+        try:
+            while True:
+                try:
+                    self.poll()
+                    self.tick()
+                except TelegramError as e:
+                    if e.status in FATAL_STATUSES:
+                        raise
+                    self._pause(str(e))
+                except (RuntimeError, ValueError, OSError) as e:
+                    # Tern restarting or an unreadable agent record must not take the phone's only link down.
+                    self._pause(f"checking the agents failed: {e}")
+        finally:
+            self._stop_applies()
 
     def _pause(self, why: str) -> None:
         self.log(f"{why}; retrying in {RETRY_SECONDS}s")
         time.sleep(RETRY_SECONDS)
 
-    def poll(self, timeout: int = POLL_SECONDS) -> None:
+    def poll(self, timeout: int | None = None) -> None:
+        if timeout is None:
+            timeout = APPLYING_POLL_SECONDS if self.applying else POLL_SECONDS
         updates = self.api(
             "getUpdates", {"offset": self.settings.offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]}
         )
@@ -514,6 +565,7 @@ class Bridge:
         self._forget(statuses)
         asking = self._ask_confirmations()  # an agent that waits for the user's answer is not stuck
         self._report_outcomes()
+        self._finish_applies()
         self._post_inbox()
         shipped: dict[str, float] = {}  # the agents that were asked to ship
         for status in statuses:
@@ -1118,23 +1170,32 @@ class Bridge:
                 path.unlink()
         return False
 
-    def _mark_confirmation(self, origin: dict, status: str) -> None:
-        """Replace the buttons of a confirmation message (or of a forge item) with what became of it. A bold title stays bold."""
+    def _mark_confirmation(self, origin: dict, status: str, buttons: list[list[dict]] | None = None) -> bool:
+        """Replace the buttons of a confirmation message (or of a forge item) with what became of it, or with `buttons` again.
+        A bold title stays bold. False: Telegram refused the edit."""
         message_id, text = origin.get("message_id"), origin.get("text")
         if message_id is None or self.settings.chat_id is None:
-            return
-        shown = f"{text}\n\n{status}" if isinstance(text, str) and text else status
-        # No reply_markup: the buttons go.
-        params = {"chat_id": self.settings.chat_id, "message_id": message_id, "text": shown, "link_preview_options": NO_PREVIEW}
-        entities = origin.get("entities")
-        if bold := [e for e in entities if isinstance(e, dict) and e.get("type") == "bold"] if isinstance(entities, list) else []:
+            return True
+        shown = "\n\n".join(part for part in (text if isinstance(text, str) else "", status) if part)
+        # Without reply_markup, the buttons go.
+        params: dict = {
+            "chat_id": self.settings.chat_id,
+            "message_id": message_id,
+            "text": shown,
+            "link_preview_options": NO_PREVIEW,
+        }
+        if bold := _bold(origin.get("entities")):
             params["entities"] = bold
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": buttons}
         try:
             self.api("editMessageText", params)
         except TelegramError as e:  # a second tap finds the message already edited
             if e.status in FATAL_STATUSES:
                 raise
             self.log(f"Could not update a message ({e}).")
+            return False
+        return True
 
     def _report_outcomes(self) -> None:
         """Say on the message of each approved call how it ended, once its gate has recorded that (`<id>.result`).
@@ -1218,27 +1279,37 @@ class Bridge:
         self._save()
 
     def _answer_inbox(self, action: str, rid: str, origin: dict, here: str | None) -> None:
-        """The user's tap on Approve or Reject under a forge item: record the answer, have forge apply it, then say on the
-        message how that ended (✅ or 🚫 and what forge says, or ⚠ and why not)."""
+        """The user's tap on Approve or Reject under a forge item: record the answer and have forge apply it in the background
+        (the message says "⏳ applying…", then how that ended: ✅ or 🚫 and what forge says, or ⚠ and why not)."""
         if not inbox.ID.fullmatch(rid):
             self.log(f"Ignored an inbox button with an invalid id ({_clip(_inline(rid), 40)!r}).")
             return
         try:
-            status, keep = self._settle_inbox(action, rid, self.backend.inbox_dir())
+            settled = self._settle_inbox(action, rid, self.backend.inbox_dir())
         except FileNotFoundError:
-            status, keep = "⚠ This item is gone from forge's inbox: nothing was done.", False
+            settled = ("⚠ This item is gone from forge's inbox: nothing was done.", False)
         except inbox.ItemError as e:
-            status, keep = f"⚠ This item {e}: nothing was done.", False
+            settled = (f"⚠ This item {e}: nothing was done.", False)
         except OSError as e:  # the inbox could not be read or written: the buttons stay for another try
-            status, keep = f"⚠ forge's inbox could not be used ({e.strerror or e}): nothing was done.", True
+            settled = (f"⚠ forge's inbox could not be used ({e.strerror or e}): nothing was done.", True)
+        if settled is None:
+            self._start_apply(action, rid, origin)
+            return
+        status, keep = settled
         if keep:  # the buttons stay for another try: what happened goes in a line of its own, not on the item
-            prefix = "" if self._topic(FORGE_TOPIC) is not None else "forge inbox: "
-            self.send(prefix + status, agent=FORGE_TOPIC, previews=False)
+            self._say_in_forge_topic(status)
         else:
             self._mark_confirmation(origin, status)
 
-    def _settle_inbox(self, action: str, rid: str, directory: Path) -> tuple[str, bool]:
-        """What to say on the tapped message, and whether its buttons stay (the answer is kept but not applied)."""
+    def _say_in_forge_topic(self, status: str) -> None:
+        prefix = "" if self._topic(FORGE_TOPIC) is not None else "forge inbox: "
+        self.send(prefix + status, agent=FORGE_TOPIC, previews=False)
+
+    def _settle_inbox(self, action: str, rid: str, directory: Path) -> tuple[str, bool] | None:
+        """What to say on the tapped message, and whether its buttons stay (the answer is kept but not applied). None: the
+        answer is recorded and forge is to apply it."""
+        if rid in self.applying:  # a button of an older copy of the item: one forge runs per item
+            return "⚠ forge is still applying this item: its message shows how that ends.", True
         earlier, done = inbox.read_answer(directory, rid), inbox.read_result(directory, rid)
         if done is not None:  # applied already: a second tap, or the edit after the first one did not reach the phone
             return _inbox_status(earlier or action, rid, None, "", done, ""), False
@@ -1253,15 +1324,94 @@ class Bridge:
             return f"⚠ Already answered {earlier} and not applied yet: tap {earlier.capitalize()} to finish it.", True
         if earlier is None:
             inbox.write_answer(directory, rid, action)
+        return None
+
+    def _start_apply(self, action: str, rid: str, origin: dict) -> None:
+        """forge applies the answer in a thread, so that the bot keeps answering meanwhile (it can take 10 minutes). The message
+        as it was is kept in telegram.json for what ends it: the loop (below), or the next start if the bot is stopped first."""
+        message_id, text = origin.get("message_id"), origin.get("text")
+        pending = {
+            "action": action,
+            "message_id": message_id,
+            "text": text if isinstance(text, str) else "",
+            "entities": _bold(origin.get("entities")),
+        }
+        if _applying_valid(pending) and self.settings.chat_id is not None:
+            self.settings.applying[rid] = pending
+            self._save()
+        self._mark_confirmation(origin, "⏳ applying…")
+        cancel = threading.Event()
+        thread = threading.Thread(target=self._apply_in_thread, args=(rid, cancel), name=f"forge-apply-{rid}", daemon=True)
+        self.applying[rid] = Run(thread, cancel, action)
+        thread.start()
+
+    def _apply_in_thread(self, rid: str, cancel: threading.Event) -> None:
+        """Only forge runs here. What is said, saved or edited is done by the loop (`_finish_applies`), never by this thread."""
         try:
-            code, err = self.backend.forge_apply(rid)
-        except RuntimeError as e:  # it did not run, or was stopped: the answer is kept, a tap again applies it
-            return f"⚠ {_clip(_inline(e), SUMMARY_MAX)}. Your answer is kept: tap {action.capitalize()} again to retry.", True
-        try:
-            result, broken = inbox.read_result(directory, rid), ""
-        except inbox.ItemError as e:
-            result, broken = None, f"the item {e}"
-        return _inbox_status(action, rid, code, err, result, broken), False
+            code, err = self.backend.forge_apply(rid, cancel)
+            self.finished.put((rid, code, err, ""))
+        except Exception as e:  # noqa: BLE001 - RuntimeError: not run or stopped; any other is a bug, and "⏳" must not stay up
+            self.finished.put((rid, None, "", str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"))
+
+    def _finish_applies(self) -> None:
+        """Say how each apply that ended went, on the message it was given on."""
+        while True:
+            try:
+                rid, code, err, error = self.finished.get_nowait()
+            except queue.Empty:
+                return
+            run = self.applying.pop(rid, None)
+            pending = self.settings.applying.get(rid)
+            self._settle_apply(rid, run.action if run else "approve", pending or {}, code, err, error)
+
+    def _settle_apply(self, rid: str, action: str, pending: dict, code: int | None, err: str, error: str) -> None:
+        """The end of an apply, on its message. `error`: not run or stopped, so the answer is kept for a tap to finish."""
+        directory = self.backend.inbox_dir()
+        buttons = None
+        if error:
+            status, keep = (
+                f"⚠ {_clip(_inline(error), SUMMARY_MAX)}. Your answer is kept: tap {action.capitalize()} again to retry.",
+                True,
+            )
+            try:
+                buttons = _buttons(rid, inbox.read_item(directory, rid).actions)
+            except (inbox.ItemError, OSError):  # gone or unreadable now: the message goes back without buttons
+                buttons = None
+        else:
+            try:
+                result, broken = inbox.read_result(directory, rid), ""
+            except inbox.ItemError as e:
+                result, broken = None, f"the item {e}"
+            status, keep = _inbox_status(action, rid, code, err, result, broken), False
+        origin = {"message_id": pending.get("message_id"), "text": pending.get("text"), "entities": pending.get("entities")}
+        # The message goes back to what it was (with its buttons) when the answer is kept, else it says how it ended; a message
+        # that cannot be edited gets the line of its own, so that "⏳ applying…" is never the last word.
+        edited = bool(pending) and self._mark_confirmation(origin, "" if keep else status, buttons if keep else None)
+        if keep or not edited:
+            self._say_in_forge_topic(status)
+        self.settings.applying.pop(rid, None)
+        self._save()
+
+    def _recover_applies(self) -> None:
+        """A bot that was stopped while forge applied an answer says, when it starts again, how that ended: forge's result if it
+        left one, else that the apply was stopped and the answer is kept (the buttons come back)."""
+        directory = self.backend.inbox_dir()
+        for rid, pending in list(self.settings.applying.items()):
+            if rid in self.applying:  # started by this process: its thread says how it ended
+                continue
+            try:
+                found = inbox.read_result(directory, rid)
+            except (inbox.ItemError, OSError):
+                found = None
+            error = "" if found is not None else "the bot was stopped while forge was applying it"
+            self._settle_apply(rid, pending["action"], pending, None, "", error)
+
+    def _stop_applies(self) -> None:
+        """The bot is stopping: forge is stopped with it. What it was applying is said at the next start (`_recover_applies`)."""
+        for run in self.applying.values():
+            run.cancel.set()
+        for run in self.applying.values():
+            run.thread.join(inbox.DRAIN_SECONDS + 1)
 
     # ------------------------------------------------------------ topics
 

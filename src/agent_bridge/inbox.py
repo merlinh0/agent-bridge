@@ -22,6 +22,8 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +42,7 @@ MAX_FILE = (
 )  # bytes read of any file: an item at its limits, every character escaped as JSON may (12 bytes), is under 44 000
 APPLY_SECONDS = 600  # forge's contract: what `forge inbox apply` may take
 DRAIN_SECONDS = 5  # how long the output of a stopped `forge inbox apply` is still collected: unmeasured
+CANCEL_POLL_SECONDS = 0.25  # how often a running forge is checked for a request to stop it (unmeasured)
 
 
 class ItemError(ValueError):
@@ -163,11 +166,13 @@ def apply(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = APPLY_SECONDS,
+    cancel: threading.Event | None = None,
 ) -> tuple[int, str]:
     """Run `forge inbox apply <rid>` in `cwd` (default: the home directory); (its exit code, the last line it wrote to stderr).
 
-    RuntimeError when it cannot run, or takes longer than `timeout`. It is stopped with everything it started then, and when
-    the bot is interrupted meanwhile: an answer that was not applied is applied by the next tap (forge's apply is idempotent).
+    RuntimeError when it cannot run, takes longer than `timeout`, or `cancel` is set (the bot is stopping). It is stopped with
+    everything it started then, and when the bot is interrupted meanwhile: an answer that was not applied is applied by the
+    next tap (forge's apply is idempotent).
     """
     forge = forge or find_forge()
     if forge is None:
@@ -184,12 +189,18 @@ def apply(
         )
     except OSError as e:
         raise RuntimeError(f"could not run forge: {e.strerror or e}") from e
+    deadline = time.monotonic() + timeout
     try:
-        _, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _stop(p)
-        raise RuntimeError(f"forge inbox apply took more than {timeout:g} s and was stopped") from None
-    except BaseException:  # the bot itself was interrupted: forge is not left running without its pipes
+        while True:
+            try:
+                _, err = p.communicate(timeout=max(min(CANCEL_POLL_SECONDS, deadline - time.monotonic()), 0.001))
+                break
+            except subprocess.TimeoutExpired:
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("forge inbox apply was stopped because the bot is stopping") from None
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"forge inbox apply took more than {timeout:g} s and was stopped") from None
+    except BaseException:  # too long, asked to stop, or the bot itself was interrupted: forge is not left running
         _stop(p)
         raise
     return p.returncode, _last_line(err.decode("utf-8", "replace"))
