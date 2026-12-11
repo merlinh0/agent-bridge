@@ -64,6 +64,7 @@ from .voice import MAX_SECONDS
 
 POLL_SECONDS = 10  # long-poll length; also how often agents' states are checked
 RETRY_SECONDS = 5
+LISTENING = "Listening. Stop with Ctrl-C."  # logged once the bot has started and begins to poll: `telegram install` waits for it
 PAIRING_SECONDS = 600
 PAIRING_ATTEMPTS = 5
 SUMMARY_MAX = 200  # a finished agent's one-line summary
@@ -408,7 +409,7 @@ class Bridge:
 
     def run_forever(self) -> None:
         self.start()
-        self.log("Listening. Stop with Ctrl-C.")
+        self.log(LISTENING)
         try:
             while True:
                 try:

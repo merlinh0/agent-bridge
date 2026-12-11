@@ -6,6 +6,7 @@ the lock), or what it does when it cannot (an error line, an exit code).
 
 from __future__ import annotations
 
+import dataclasses
 import plistlib
 from collections.abc import Mapping
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 from launchd_world import FakeLaunchd, running, waiting
 
-from agent_bridge import bot_schedule, botlock, cli, inbox, launchd, store
+from agent_bridge import bot_schedule, botlock, cli, inbox, launchd, remote, store
 
 UID = 501
 LABEL = "com.merlinh0.agent-bridge.telegram"
@@ -56,6 +57,7 @@ class Mac:
         def start(label: str, plist: Path) -> None:
             self.log(f"2026-12-11T18:50:00+01:00 Starting the bot (pid {pid})")
             self.log(f"2026-12-11T18:50:01+01:00 Telegram bot @{username} (https://t.me/{username})")
+            self.log(f"2026-12-11T18:50:02+01:00 {remote.LISTENING}")
             self.launchd.loaded[label] = running(pid)
             self.lock = botlock.Holder(pid)
 
@@ -97,7 +99,7 @@ def test_install_writes_the_job_loads_it_and_says_when_the_bot_is_connected(mac)
     assert mac.launchd.verbs() == [f"bootstrap {LABEL}.plist"]
     assert (mac.agents / f"{LABEL}.plist").stat().st_mode & 0o777 == 0o644
     assert f"  wrote    {mac.agents / f'{LABEL}.plist'}" in mac.lines
-    assert mac.lines[-1] == f"  running  pid 4242: connected as @test_bot; the log is {log}"
+    assert mac.lines[-1] == f"  running  pid 4242: listening as @test_bot; the log is {log}"
 
 
 def test_the_job_a_mac_gets_runs_caffeinate_on_the_launcher_of_this_installation():
@@ -138,22 +140,24 @@ def test_install_tells_a_bot_that_stopped_right_after_it_started_and_what_its_lo
     assert not any("connected" in line for line in mac.lines)
 
 
-def test_install_says_so_when_the_bot_never_says_it_is_connected(mac):
+def test_install_says_so_when_the_bot_never_finishes_starting(mac):
     mac.launchd.on_load = lambda label, plist: mac.launchd.loaded.__setitem__(label, running(4242))
 
     assert mac.scheduler().install() == 1
 
     assert len(mac.pauses) == int(bot_schedule.START_SECONDS / bot_schedule.POLL_SECONDS)
-    assert any("has not said it is connected after 20 s" in line for line in mac.lines)
+    assert any("has not finished starting after 20 s" in line for line in mac.lines)
 
 
-def test_only_what_the_bot_wrote_after_this_start_says_it_is_connected(mac):
-    mac.log("2026-12-10T08:00:00+01:00 Telegram bot @old_bot (https://t.me/old_bot)")  # the last run's line is still in the log
+def test_only_what_the_bot_wrote_after_this_start_says_it_is_listening(mac):
+    mac.log(
+        "2026-12-10T08:00:00+01:00 Telegram bot @old_bot (https://t.me/old_bot)", f"2026-12-10T08:00:01+01:00 {remote.LISTENING}"
+    )
     mac.launchd.on_load = lambda label, plist: mac.launchd.loaded.__setitem__(label, running(4242))
 
     assert mac.scheduler().install() == 1
 
-    assert not any("connected as" in line for line in mac.lines)
+    assert not any("listening as" in line for line in mac.lines)
 
 
 def test_installing_again_changes_nothing_and_says_whether_the_bot_runs(mac):
@@ -356,3 +360,45 @@ def test_the_command_line_runs_the_job_with_this_installations_launcher_and_a_fa
         cli.main(["telegram", "install", "--unpair"])
     with pytest.raises(SystemExit):
         cli.main(["telegram", "restart"])  # argparse: not an action
+
+
+def test_install_does_not_call_a_bot_up_on_its_connection_line_alone(mac):
+    # `Telegram bot @…` is logged after getMe; the commands, the Tern scan and the topics come after it, and any of them can end the bot.
+    def start(label: str, plist: Path) -> None:
+        mac.log(
+            "2026-12-11T18:50:00+01:00 Starting the bot (pid 4242)",
+            "2026-12-11T18:50:01+01:00 Telegram bot @test_bot (https://t.me/test_bot)",
+        )
+        mac.launchd.loaded[label] = running(4242)
+
+    def dies_while_waited_for(seconds: float) -> None:
+        mac.pauses.append(seconds)
+        mac.log("agent-bridge: Telegram setMyCommands failed: HTTP 502: Bad Gateway")
+        mac.launchd.loaded[LABEL] = waiting(1, "1")
+
+    mac.launchd.on_load = start
+    scheduler = dataclasses.replace(mac.scheduler(), pause=dies_while_waited_for)
+
+    assert scheduler.install() == 1
+
+    assert "    agent-bridge: Telegram setMyCommands failed: HTTP 502: Bad Gateway" in mac.lines
+    assert not any("running" in line for line in mac.lines)
+
+
+def test_a_line_of_another_start_is_not_this_starts(mac):
+    # A restart, or the job this one replaced, logged its own `Listening.`: only the one after this pid's own start line counts.
+    def start(label: str, plist: Path) -> None:
+        mac.log(
+            "2026-12-11T18:49:00+01:00 Starting the bot (pid 111)",
+            "2026-12-11T18:49:01+01:00 Telegram bot @old_bot (https://t.me/old_bot)",
+            f"2026-12-11T18:49:02+01:00 {remote.LISTENING}",
+            "2026-12-11T18:50:00+01:00 Starting the bot (pid 4242)",
+        )
+        mac.launchd.loaded[label] = running(4242)
+
+    mac.launchd.on_load = start
+
+    assert mac.scheduler().install() == 1
+
+    assert any("has not finished starting after 20 s" in line for line in mac.lines)
+    assert not any("listening as" in line for line in mac.lines)

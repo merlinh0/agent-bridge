@@ -165,3 +165,6 @@
   tab in the window it is in, looked up like everywhere else: the cleanup passed no window, which outside a Tern pane is the CLI's
   default, not the window `spawn_tab` chose, so the tab stayed. When Tern cannot be read the tab stays and the start's own error is
   the one reported.
+- `telegram install` waits for the bot's `Listening.` line after its own `Starting the bot (pid N)` (N is the job's pid), not for
+  `Telegram bot @…`: that line is logged right after getMe, before the commands are registered and Tern is read, so a bot that failed
+  there was reported as running. A line of another start (the job it replaced, a restart) does not count.

@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import botlock, launchd, proc, store
+from . import botlock, launchd, proc, remote, store
 
 LABEL = launchd.label("telegram")
 CAFFEINATE = "/usr/bin/caffeinate"
@@ -115,16 +115,23 @@ class Scheduler:
         return 1
 
     def _await_start(self, seen: int) -> int:
-        """After a start: wait until the bot says it is connected to Telegram, or its process is gone. 0 when it is up."""
+        """After a start: wait until the bot has finished starting, or its process is gone. 0 when it listens.
+
+        Finished is the `Listening.` line that follows the bot's own `Starting the bot (pid N)`, N being the job's pid. The line
+        `Telegram bot @…` is logged earlier, right after getMe: the commands, the Tern scan and the topics come after it, and any of
+        them can still end the bot. And a line of another start (the job this one replaced, a restart) is not this start's."""
         log = log_path()
         said = ""
         for _ in range(int(START_SECONDS / POLL_SECONDS)):
             said = _since(log, seen)
             service = self.job.service()
-            connected = re.search(r"Telegram bot @(\S+)", said)
-            if connected and service is not None and service.pid is not None:
-                self.out(f"  running  pid {service.pid}: connected as @{connected[1]}; the log is {log}")
-                return 0
+            if service is not None and service.pid is not None:
+                started = re.search(rf"Starting the bot \(pid {service.pid}\)", said)
+                mine = said[started.end() :] if started else ""
+                if remote.LISTENING in mine:
+                    who = re.search(r"Telegram bot @(\S+)", mine)
+                    self.out(f"  running  pid {service.pid}: listening{f' as @{who[1]}' if who else ''}; the log is {log}")
+                    return 0
             if service is None or (service.pid is None and (service.signal or service.last_exit not in (None, "(never exited)"))):
                 self.out(f"  stopped  the bot ended right after it started. The end of {log}:")
                 for line in said.splitlines()[-TAIL_LINES:]:
@@ -132,7 +139,7 @@ class Scheduler:
                 return 1
             self.pause(POLL_SECONDS)
         self.out(
-            f"  waiting  the bot has not said it is connected after {START_SECONDS} s: `agent-bridge telegram status`, and {log}"
+            f"  waiting  the bot has not finished starting after {START_SECONDS} s: `agent-bridge telegram status`, and {log}"
         )
         return 1
 
