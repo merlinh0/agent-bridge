@@ -102,6 +102,10 @@ def test_an_answer_that_is_exactly_what_was_asked_is_a_plan_in_the_items_own_ter
         (plan_text(short={"G1": "Login\u202e"}), "hidden character"),
         (plan_text(short={"G1": "🔥 Login"}), "emoji"),
         (plan_text(short={"G1": 5}), "short[G1] is not text"),
+        (plan_text(standfirst="."), "standfirst has no letter or digit"),
+        (plan_text(standfirst=" … "), "standfirst has no letter or digit"),
+        (plan_text(short={"G1": "."}), "short[G1] has no letter or digit"),
+        (plan_text(short={"G1": "—"}), "short[G1] has no letter or digit"),
     ],
 )
 def test_an_answer_that_is_anything_else_is_not_used_and_says_what_was_wrong(text, why):
@@ -188,23 +192,66 @@ def test_brief_says_when_there_is_no_brief_today_or_it_kept_no_list(state):
     assert [p.text for p in brief.today_pages(NOW)] == ["☀️ Friday Dec 11 · nothing to list"]
 
 
-def test_a_list_that_is_not_a_list_of_lines_is_a_state_that_cannot_be_read(state):
-    for broken in (
-        "x",
-        [{"waiting": True}],
-        [{"waiting": "yes", "parts": [["a", None, 0]]}],
-        [{"waiting": True, "parts": []}],
-        [{"waiting": True, "parts": [["", None, 0]]}],  # no words to link
-        [{"waiting": True, "parts": [["a", None, 2]]}],
-        [{"waiting": True, "parts": [["a", "https://x.example/", 1]]}],  # bold and a link at once
-        [{"waiting": True, "parts": [["a", 5, 0]]}],
-    ):
-        brief.State({}, {}, {DAY: {"status": "sent", "message_id": 5, "items": broken}}).save(brief.state_path())
-        with pytest.raises(brief.BriefError, match="brief-state.json has a run record with a list"):
-            brief.State.load(brief.state_path())
-    good = [{"waiting": True, "parts": [["a", "https://x.example/", 0], [" b", None, 0], ["c", None, 1]]}]
-    brief.State({}, {}, {DAY: {"status": "sent", "message_id": 5, "items": good}}).save(brief.state_path())
-    assert brief.State.load(brief.state_path()).runs[DAY]["items"] == good
+GOOD = {"waiting": True, "parts": [["a", "https://x.example/", 0], [" b", None, 0], ["c", None, 1]]}
+LOST_PART = "a part with no words"
+NOT_SHOWN = "a part that is neither plain, bold nor a link"
+
+
+@pytest.mark.parametrize(
+    ("items", "kept", "said"),
+    [
+        ("x", None, "its list, which is not a list"),
+        ([{"waiting": True}], [], "a line that is not a line"),
+        ([{"waiting": "yes", "parts": [["a", None, 0]]}], [], "a line that is not a line"),
+        ([{"waiting": True, "parts": []}], [], "a line without words"),
+        ([{"waiting": True, "parts": [["", None, 0]]}], [], LOST_PART),  # its only part: the line goes with it
+        ([{"waiting": True, "parts": [["a", None, 2]]}], [], NOT_SHOWN),
+        ([{"waiting": True, "parts": [["a", "https://x.example/", 1]]}], [], NOT_SHOWN),  # bold and a link at once
+        ([{"waiting": True, "parts": [["a", 5, 0]]}], [], NOT_SHOWN),
+        (
+            [GOOD, {"waiting": False, "parts": [["x", None, 0], ["", None, 0], [" y", None, 0]]}],
+            [GOOD, {"waiting": False, "parts": [["x", None, 0], [" y", None, 0]]}],
+            LOST_PART,
+        ),  # one part of one line: only that part is lost
+    ],
+)
+def test_a_part_of_the_list_that_cannot_be_shown_costs_that_part_and_is_said_never_the_state_file(
+    state, capsys, items, kept, said
+):
+    run = {"status": "sent", "message_id": 5, "items": items}
+    brief.State({"github": "2026-12-10T18:00:00Z"}, {}, {DAY: run}).save(brief.state_path())
+
+    loaded = brief.State.load(brief.state_path())  # BriefError: the bookkeeping of every brief refused for what /brief shows
+
+    record = loaded.runs[DAY]
+    assert record["status"] == "sent" and record["message_id"] == 5 and loaded.bookmarks == {"github": "2026-12-10T18:00:00Z"}
+    assert record.get("items") == kept  # None: the record keeps no list at all
+    said_in_the_log = capsys.readouterr().err
+    assert said in said_in_the_log and DAY in said_in_the_log and "brief-state.json" in said_in_the_log
+
+
+def test_a_list_that_is_sound_is_kept_as_it_was_and_nothing_is_said(state, capsys):
+    brief.State({}, {}, {DAY: {"status": "sent", "message_id": 5, "items": [GOOD]}}).save(brief.state_path())
+
+    assert brief.State.load(brief.state_path()).runs[DAY]["items"] == [GOOD]
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("source", ["github", "agents"])
+def test_a_title_that_is_only_a_period_still_has_words_and_leaves_a_run_record_that_can_be_read(state, capsys, source):
+    github = source == "github"
+    only = Item(
+        source, "acme/app#9" if github else "fix-cache", ".", "needs you", True, NOW, "https://github.com/acme/app/pull/9" if github else None,
+        phrase="" if github else "needs you", review=github,
+    )  # fmt: skip
+
+    laid = layout.compose([layout.Line(only, "new")], {source: Read([only])}, date(2026, 12, 11), 15, None, "yesterday")
+
+    (entry,) = laid.entries  # ValueError for a pull request (a link on no words), an empty part for an agent
+    assert entry["parts"][0] == (["app#9", "https://github.com/acme/app/pull/9", 0] if github else ["fix-cache", None, 1])
+    assert all(part[0] for part in entry["parts"]) and ("app#9" in laid.message.text if github else True)
+    brief.State({}, {}, {DAY: {"status": "sent", "message_id": 5, "items": list(laid.entries)}}).save(brief.state_path())
+    assert brief.State.load(brief.state_path()).runs[DAY]["items"] == list(laid.entries) and capsys.readouterr().err == ""
 
 
 def test_the_full_list_is_paged_under_telegrams_limit_with_every_link_where_its_words_are():

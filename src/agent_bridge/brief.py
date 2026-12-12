@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone, tzinfo
@@ -208,6 +209,15 @@ class State:
             raise BriefError(f"{path} cannot be read ({e}); fix it or delete it, which forgets what was reported") from e
         if (why := _state_problem(data)) is not None:
             raise BriefError(f"{path} {why}; fix it or delete it, which forgets what was reported")
+        for day, record in data["runs"].items():
+            if "items" in record:  # what /brief lists: a part it cannot show costs that part, never the bookkeeping beside it
+                if isinstance(record["items"], list):
+                    record["items"], lost = layout.sound_entries(record["items"])
+                else:
+                    del record["items"]
+                    lost = ["its list, which is not a list"]
+                for what in lost:
+                    print(f"{path}: the brief of {day} skipped {what} in its list", file=sys.stderr)
         return cls(data["bookmarks"], data["ledger"], data["runs"])
 
     def save(self, path: Path) -> None:
@@ -243,9 +253,6 @@ def _state_problem(data: object) -> str | None:
         return "has run records that are not a status per date"
     if not all(isinstance(r.get("message_id"), int) for r in runs.values() if r["status"] in ("sent", "noted")):
         return "has a sent run without its message id"
-    for record in runs.values():
-        if "items" in record and (why := layout.entries_problem(record["items"])):
-            return f"has a run record with {why}"
     return None
 
 

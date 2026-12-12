@@ -181,6 +181,8 @@ def _words(value: object, what: str, limit: int) -> str:
     if not isinstance(value, str) or not value.strip():
         raise PlanError(f"{what} is not text")
     text = value.strip()
+    if not any(ch.isalnum() for ch in text):
+        raise PlanError(f"{what} has no letter or digit")
     if len(text) > limit:
         raise PlanError(f"{what} has {len(text)} characters, over {limit}")
     if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "So") or "\ufe00" <= ch <= "\ufe0f" for ch in text):
@@ -283,14 +285,16 @@ def rank(lines: Sequence[Line], plan: Plan | None = None) -> tuple[list[Line], l
 
 def _label(line: Line, short: Mapping[Key, str]) -> str:
     """The words that carry the link: the model's shorter title, else the title (a pull request's by `style.pr_label`). A closing
-    period goes: what follows the words is a comma, and an agent's summary is a sentence."""
+    period goes: what follows the words is a comma, and an agent's summary is a sentence. Never empty, whatever the title says
+    ("."): a link on no words is refused by `style.link`, and an empty part would make the run record unreadable."""
     item = line.item
-    if words := short.get(_key(line)):
-        return words.removesuffix(".")
     if item.source == "github":
         repo, _, number = item.id.rpartition("#")
-        return style.pr_label(repo, int(number), item.title).removesuffix(".")
-    return style.clip(item.title, style.PR_TITLE_MAX).removesuffix(".")
+        title, last = style.pr_label(repo, int(number), item.title), style.pr_label(repo, int(number), None)  # `app#12`
+    else:
+        title = last = style.clip(item.title, style.PR_TITLE_MAX) or item.id
+    words = short.get(_key(line)) or title
+    return words.removesuffix(".") or title.removesuffix(".") or last
 
 
 def _parts(line: Line, label: str, first: bool) -> list[Part]:
@@ -458,22 +462,32 @@ def _entries(waiting: Sequence[Line], moved: Sequence[Line], agent_lines: Sequen
 # --- the full list: `/brief` ------------------------------------------------------------------------------------------
 
 
-def entries_problem(entries: object) -> str | None:
-    """What is wrong with the list a run record keeps, or None: the bot reads it, so it is checked like any input."""
-    if not isinstance(entries, list):
-        return "a list that is not a list"
+def sound_entries(entries: Sequence) -> tuple[list[dict], list[str]]:
+    """The lines of a run record's list that `pages` can show, and what had to be left out. The bot reads the record, so it is
+    checked like any input; but the list is only what `/brief` shows (the brief's bookkeeping is elsewhere in the state), so a
+    part or a line that cannot be shown is skipped and named, never a reason to refuse the file."""
+    kept: list[dict] = []
+    skipped: list[str] = []
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"waiting", "parts"} or not isinstance(entry["waiting"], bool):
-            return "a list entry that is not a line"
-        parts = entry["parts"]
-        if not isinstance(parts, list) or not parts:
-            return "a list entry without words"
-        for part in parts:
+            skipped.append("a line that is not a line")
+            continue
+        if not isinstance(entry["parts"], list) or not entry["parts"]:
+            skipped.append("a line without words")
+            continue
+        shown = []
+        for part in entry["parts"]:
             if not (isinstance(part, list) and len(part) == 3 and isinstance(part[0], str) and part[0]):
-                return "a list entry whose words are not text"
-            if not (part[1] is None or isinstance(part[1], str)) or part[2] not in (0, 1) or (part[1] and part[2]):
-                return "a list entry whose words are neither plain, bold nor a link"
-    return None
+                skipped.append("a part with no words")
+            elif not (part[1] is None or isinstance(part[1], str)) or part[2] not in (0, 1) or (part[1] and part[2]):
+                skipped.append("a part that is neither plain, bold nor a link")
+            else:
+                shown.append(part)
+        if shown:
+            kept.append({"waiting": entry["waiting"], "parts": shown})
+        else:
+            skipped.append("a line without words")
+    return kept, skipped
 
 
 def pages(entries: Sequence[dict], today: date, read_at: str | None) -> list[style.Message]:
