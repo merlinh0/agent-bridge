@@ -21,7 +21,7 @@ import pytest
 from snapshot import check as snap
 from snapshot import render
 
-from agent_bridge import botlock, cli, inbox, ledger, remote, store, telegram
+from agent_bridge import botlock, brief, cli, inbox, ledger, remote, store, style, telegram
 from agent_bridge.remote import NOT_PAIRED, PAIRING_ATTEMPTS, Backend, Bridge
 from agent_bridge.telegram import TelegramError
 from agent_bridge.tern import CLOSED, TernClosed
@@ -183,6 +183,7 @@ class FakeAgents:
         self.request_ids = itertools.count(0xAB000001)
         self.tern_closed = False  # Tern is not open: what reads or types into agents fails as the real thing does
         self.tasks: dict[str, str] = {}  # the task each agent was started with, as its record keeps it
+        self.brief: list[style.Message] | Exception = []  # today's brief in full (/brief), or how reading its state fails
 
     def _statuses(self) -> list[dict]:
         if self.tern_closed:
@@ -194,6 +195,11 @@ class FakeAgents:
             raise TernClosed(reason="`tern inspect --json …` failed (1): Tern is not running")
         self.to_orchestrator.append(text)
         return "typed into live session"
+
+    def _brief_pages(self) -> list[style.Message]:
+        if isinstance(self.brief, Exception):
+            raise self.brief
+        return self.brief
 
     def backend(self) -> Backend:
         return Backend(
@@ -212,6 +218,7 @@ class FakeAgents:
             confirm_dir=lambda: self.confirm,
             inbox_dir=lambda: self.inbox,
             ledger_entries=self._ledger_entries,
+            brief_pages=self._brief_pages,
             ledger_record=lambda name, pr: self.ledger_recorded.append((name, pr)),
             ledger_settle=self._ledger_settle,
             forge_apply=self._forge_apply,
@@ -479,6 +486,35 @@ def test_status_and_errors_are_readable(api, agents, settings):
         "⚠ unknown agent 'nope'",
         "⚠ Unknown command /frobnicate: send /help for the list",
     ]
+
+
+def test_brief_sends_every_page_of_todays_brief_where_it_was_asked_with_its_links_and_no_link_card(api, agents, settings):
+    agents.set("fix-cache", "idle")
+    first = style.Message.line("brief", "Friday Dec 11 · 2 items").add("\n\n", style.bold("Waiting on you"))
+    second = style.Message().add("• ", style.link("Fix login", "https://github.com/acme/app/pull/1"), ", CI red")
+    agents.brief = [first, second]
+    b = bridge(api, agents, paired(settings))
+    thread = api.topic_ids["fix-cache"]
+
+    receive(b, api, text_update(1, "/brief@some_bot"), in_topic(text_update(2, "/brief"), thread))
+
+    sent = [p for method, p in api.calls if method == "sendMessage"]
+    assert [render(p) for p in sent[:2]] == [
+        "☀️ Friday Dec 11 · 2 items\n\n**Waiting on you**\n",
+        "• [Fix login](https://github.com/acme/app/pull/1), CI red\n",
+    ]  # the page's words and links, each page with its own offsets
+    assert all(p["link_preview_options"] == {"is_disabled": True} for p in sent)
+    assert "message_thread_id" not in sent[0] and sent[2]["message_thread_id"] == thread  # asked in a topic, answered there
+    assert ("brief", "Today's brief, in full") in remote.COMMANDS
+
+
+def test_brief_says_why_when_the_state_of_the_brief_cannot_be_read(api, agents, settings):
+    agents.brief = brief.BriefError("brief-state.json cannot be read (boom); fix it or delete it")
+    b = bridge(api, agents, paired(settings))
+
+    receive(b, api, text_update(1, "/brief"))
+
+    assert api.sent() == ["⚠ brief-state.json cannot be read (boom); fix it or delete it"]
 
 
 def test_buttons_run_the_matching_command(api, agents, settings):

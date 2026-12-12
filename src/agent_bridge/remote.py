@@ -9,7 +9,7 @@ button, links on words, plain English.
 - Each agent has its own forum topic in the private chat (created when the bot first sees it; if Telegram
   refuses topics, everything stays in the main chat). Text and voice written in a topic go to that agent,
   and /report, /diff, /screen, /ship there need no argument.
-- Commands read or message one agent directly: /status, /report, /diff, /screen, /ship, /to.
+- Commands read or message one agent directly: /status, /report, /diff, /screen, /ship, /to. /brief shows today's brief in full.
 - When an agent starts, its topic gets one line (🤖 Started: its goal) with a Prompt button that sends the whole task it was
   given; the task is in the agent's record, so the button works after the bot restarts.
 - When an agent finishes its turn the bot posts one line in its topic (✅ and its one-line summary), with buttons for the
@@ -50,7 +50,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from . import inbox, ledger, store, tern
+from . import inbox, ledger, store, style, tern
 from .agents import BUSY, STEWARD_SKILL
 from .style import EMOJI, LINE_MAX, NO_PREVIEW, Message, bold, clip, link, pr_label
 from .telegram import (
@@ -121,6 +121,7 @@ APPLYING_POLL_SECONDS = 2  # long-poll length while forge applies an answer: how
 
 COMMANDS = [
     ("status", "Every agent and its state"),
+    ("brief", "Today's brief, in full"),
     ("report", "[agent] Its full report"),
     ("diff", "[agent] Files it changed"),
     ("screen", "[agent] What its tab shows"),
@@ -133,6 +134,7 @@ HELP = """💬 Write anything to talk to the orchestrator.
 Give it a goal, approve its plan, ask for changes. Each agent has its own topic: write there to talk to that agent.
 
 /status – every agent and where it is
+/brief – today's brief, in full
 /report [agent] – its full report
 /diff [agent] – the files it changed
 /screen [agent] – what its tab shows
@@ -171,6 +173,9 @@ class Backend:
     confirm_dir: Callable[[], Path]  # where desk agents' gates leave their requests, and where the answers go
     inbox_dir: Callable[[], Path]  # forge's inbox: where its items are and where the answers go
     ledger_entries: Callable[[], list[dict]]  # the agent ledger's lines (ledger.load); ValueError when the file is broken
+    brief_pages: Callable[
+        [], list[style.Message]
+    ]  # today's brief in full, as messages (brief.today_pages); RuntimeError: state unreadable
     ledger_record: Callable[[str, dict], None]  # an agent and its pull request, just read: write its ledger line
     ledger_settle: Callable[
         [dict], None
@@ -184,7 +189,7 @@ class Backend:
 
 
 def live_backend(server_command: list[str], download: Callable[[str], bytes], upload: Uploader) -> Backend:
-    from . import agents, orchestrator, server, tern, voice
+    from . import agents, brief, orchestrator, server, tern, voice
 
     def transcribe(audio: bytes) -> str:
         # Looked up on each note, so `agent-bridge voice setup` takes effect without restarting the bot.
@@ -215,6 +220,7 @@ def live_backend(server_command: list[str], download: Callable[[str], bytes], up
         confirm_dir=lambda: store.CONFIRM,
         inbox_dir=lambda: inbox.directory(os.environ, Path.home()),
         ledger_entries=ledger.load,
+        brief_pages=brief.today_pages,
         ledger_record=lambda name, pr: ledger.record(store.load(name), ended=False, pr=pr),
         ledger_settle=lambda entry: ledger.settle(entry, ledger.read_pr_of(entry)),
         forge_apply=lambda rid, cancel: inbox.apply(rid, cancel=cancel),
@@ -611,6 +617,9 @@ class Bridge:
             self.send(HELP, agent=here)
         elif action == "status":
             self.say(self._status(), here)
+        elif action == "brief":
+            for page in self.backend.brief_pages():
+                self.say(page, here)
         elif action == "orchestrator":
             self.backend.message_orchestrator(argument)
             self._delivered(message_id, "Sent to the orchestrator")

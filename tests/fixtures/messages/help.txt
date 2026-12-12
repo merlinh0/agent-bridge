@@ -2,6 +2,7 @@
 Give it a goal, approve its plan, ask for changes. Each agent has its own topic: write there to talk to that agent.
 
 /status – every agent and where it is
+/brief – today's brief, in full
 /report [agent] – its full report
 /diff [agent] – the files it changed
 /screen [agent] – what its tab shows
