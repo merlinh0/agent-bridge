@@ -656,18 +656,30 @@ def test_ship_agent_is_an_acting_tool_that_the_orchestrator_may_call():
     assert "mcp__agent_bridge_ship_agent" not in orchestrator.DENIED_TOOLS
 
 
-def test_every_brief_begins_with_the_users_own_words_and_every_agent_checks_its_work_against_them():
+def test_every_brief_begins_with_the_users_own_words_and_an_agent_that_has_them_checks_its_work_against_them():
     orchestrator, agent, desk = (
         " ".join(text.split()) for text in (server.ORCHESTRATOR_RULES, server.AGENT_RULES, server.DESK_RULES)
     )
 
     assert "always begins with `## User request (verbatim)`" in orchestrator
     assert "in order, copied as they wrote them (untranslated" in orchestrator and "(Send / Cancel)" in orchestrator
-    assert 'begins with a section "User request (verbatim)"' in agent and "Before you write your Report" in agent
+    # Only the Telegram orchestrator writes that section: an agent started by any other caller has no such task, and its rules
+    # must not send it looking for one.
+    assert 'When your task begins with a section "User request (verbatim)"' in agent and "before you write your Report" in agent
     assert "check your final work against it, one ask at a time" in agent and "their words win" in agent
+    assert "which asks of the User request are done and which are not (when your task has that section)" in agent
     assert (
-        'begins with a section "User request (verbatim)"' in desk and "Before each Report, check your answer against it" in desk
+        'When your task begins with a section "User request (verbatim)"' in desk
+        and "Before each Report, check your answer against it" in desk
     )
+
+
+def test_start_agent_asks_every_caller_to_begin_the_task_with_the_users_own_words():
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+    task = " ".join((tools["start_agent"].description or "").split())
+
+    assert "begins with a section `## User request (verbatim)`" in task
+    assert "the user's exact words" in task and "untranslated" in task
 
 
 def test_a_start_that_fails_once_its_tab_exists_closes_it_in_the_window_it_is_in(state, repo, fake_tern, monkeypatch):

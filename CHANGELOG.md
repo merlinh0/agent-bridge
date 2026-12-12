@@ -207,5 +207,6 @@
 - A new agent is announced in its topic (`🤖 Started: <goal>`) with a **Prompt** button that sends the whole task as plain
   text, read from the agent's stored record, so it works after a restart. Agents present when the bot starts, the orchestrator
   and adopted sessions are not announced; the announced ones are kept in `telegram.json`. Every brief the orchestrator writes
-  begins with `## User request (verbatim)` (the user's own words, every message that shaped the task, untranslated), and every
-  agent checks its final work against it, ask by ask, and says in its Report which are done.
+  begins with `## User request (verbatim)` (the user's own words, every message that shaped the task, untranslated), and
+  `start_agent` asks every caller to begin its task that way; an agent whose task has that section checks its final work
+  against it, ask by ask, and says in its Report which are done.
