@@ -115,6 +115,24 @@ def test_a_pull_request_is_said_with_one_status_phrase_and_the_first_name_of_who
     }  # the status the ledger knows is not any of these words: see the tests above
 
 
+def test_a_name_a_phone_would_make_tappable_is_not_said_after_by():
+    world = World()
+    asked(
+        world,
+        pr(1, author="eve", name="secure-login.com Support", asked=["merlin-naboo"]),  # a stranger chooses their profile name
+        pr(2, author="mallory", name="@evil_helpdesk", asked=["merlin-naboo"]),
+        pr(3, author="trudy", name="help@evil.example", asked=["merlin-naboo"]),
+        pr(4, author="marie", name="Marie-Claire Dupont", asked=["merlin-naboo"]),
+    )
+
+    assert {i.id: i.who for i in read(world).items} == {
+        "acme/app#1": "",
+        "acme/app#2": "",
+        "acme/app#3": "",
+        "acme/app#4": "Marie-Claire",
+    }
+
+
 def test_the_same_pull_request_seen_by_two_of_the_accounts_is_one_item_with_both_roles():
     world = World()
     node = pr(1, author="merlin-naboo", asked=["sashabriffaux-png"])

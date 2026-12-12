@@ -106,11 +106,25 @@ def test_an_answer_that_is_exactly_what_was_asked_is_a_plan_in_the_items_own_ter
         (plan_text(standfirst=" … "), "standfirst has no letter or digit"),
         (plan_text(short={"G1": "."}), "short[G1] has no letter or digit"),
         (plan_text(short={"G1": "—"}), "short[G1] has no letter or digit"),
+        (plan_text(standfirst="verify at secure-login.com"), "address"),
+        (plan_text(standfirst="ping @evil_helpdesk"), "address"),
+        (plan_text(standfirst="mail help@evil.example"), "address"),
+        (plan_text(short={"G1": "Login on secure-login.com"}), "address"),
+        (plan_text(short={"G1": "@evil_helpdesk wrote"}), "address"),
+        (plan_text(short={"G1": "Fix auth.py race"}), "address"),  # a file name ends like a country's domain: Telegram links it
     ],
 )
 def test_an_answer_that_is_anything_else_is_not_used_and_says_what_was_wrong(text, why):
     with pytest.raises(layout.PlanError, match=re.escape(why)):
         layout.parse_plan(text, _lines(), 70, 5)
+
+
+@pytest.mark.parametrize(
+    "words", ["mostly reviews, e.g. v1.2 and 3.5 days.", "wait... then U.S. rules", "2 PRs. Check them", "CI red on 1.5k lines"]
+)
+def test_ordinary_punctuation_is_not_an_address(words):
+    assert layout.parse_plan(plan_text(standfirst=words), _lines(), 70, 5).standfirst == words
+    assert layout.parse_plan(plan_text(short={"G1": words}), _lines(), 70, 5).short == {("github", "acme/app#1"): words}
 
 
 # --- how much fits ------------------------------------------------------------------------------------------------------

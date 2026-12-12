@@ -35,6 +35,9 @@ TITLE_MAX = 100  # characters of a title on a line of the brief: unmeasured, a p
 REASON_MAX = 90  # characters of what a failed call said, in the line that names it: unmeasured, a phone line
 STATUS_MAX = 60  # characters of a status before it is cut: unmeasured
 SOURCES = ("github", "slack", "linear", "agents")
+# What a phone makes tappable inside words: an email or an @mention (an `@`), a link (a scheme, `www.`, markdown's `](`), a
+# domain (a dot, then two letters or more: `secure-login.com`, and a file name such as `auth.py`, which Telegram links too).
+TAPPABLE = re.compile(r"@|://|\bwww\.|\]\(|[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}|\b[\w-]+(?:\.[\w-]+)+/", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -148,9 +151,11 @@ def _ci(rollup: dict | None) -> tuple[str | None, list[str]]:
 
 
 def _first_name(name: object) -> str:
-    """The first word of a GitHub profile name, or "" when there is none worth showing: a bot, a profile left blank."""
+    """The first word of a GitHub profile name, or "" when there is none worth showing: a bot, a profile left blank, a name
+    that a phone would make tappable ("secure-login.com", "@helpdesk": a stranger who opens a pull request chooses theirs)."""
     words = clean(name, 40).split() if isinstance(name, str) else []
-    return words[0] if words and any(ch.isalpha() for ch in words[0]) else ""
+    first = words[0] if words else ""
+    return first if any(ch.isalpha() for ch in first) and not TAPPABLE.search(first) else ""
 
 
 def _pull_item(node: dict, logins: frozenset[str], via: str) -> Item | None:

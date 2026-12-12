@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from . import style, telegram
-from .brief_sources import Item, Read, clean
+from .brief_sources import TAPPABLE, Item, Read, clean
 
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -46,9 +46,6 @@ MAX_ENTITIES = 100
 SHORT_MAX = 70  # characters of a model's shorter title (the user's choice)
 REFS = {"github": "G", "slack": "S", "linear": "L"}  # the ids the model sees; the agents are one line, not placed by it
 PLAN_KEYS = frozenset({"standfirst", "first", "top3", "moved", "short"})
-# What makes words an address, in a message that Telegram would turn into a link of its own: a scheme, www., markdown's
-# `](`, a domain with a path.
-ADDRESS = re.compile(r"://|\bwww\.|\]\(|\b[\w-]+(?:\.[\w-]+)+/", re.IGNORECASE)
 # What a status says that a title may already say, so that the line does not say it twice.
 ECHO = {
     "mentioned you": re.compile(r"\bmention", re.IGNORECASE),
@@ -130,13 +127,13 @@ Answer with ONLY a JSON object: valid JSON, no prose, no code fence, no code or 
 keys:
 "standfirst": one line of at most {standfirst} characters that reads the shape of the day, in the manner of "mostly reviews
 today, nothing of yours is broken." (do not copy it): it starts in lower case and ends with a period. Say only what the items
-show. No emoji.
+show. No emoji, no @name, no file name or domain.
 "first": the id of the one item the user should do first, the most useful thing they can do now, among the items with
 "waiting": true. null only when no item waits.
 "top3": the ids of at most 3 other items with "waiting": true, the most pressing first.
 "moved": the ids of at most {moved} items with "waiting": false, the ones most worth a look first.
 "short": for each id you put in first, top3 or moved, its title in at most {short} characters: plain English, no jargon, no
-owner or repository prefix, no emoji, no link, no address. Keep who or what it is about.
+owner or repository prefix, no emoji, no link, no address, no @name, no file name or domain. Keep who or what it is about.
 Each id appears once in all of first, top3 and moved.
 """
 
@@ -187,8 +184,8 @@ def _words(value: object, what: str, limit: int) -> str:
         raise PlanError(f"{what} has {len(text)} characters, over {limit}")
     if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "So") or "\ufe00" <= ch <= "\ufe0f" for ch in text):
         raise PlanError(f"{what} has a line break, an emoji or a hidden character")
-    if ADDRESS.search(text):
-        raise PlanError(f"{what} has an address in it: links come from the items")
+    if TAPPABLE.search(text):
+        raise PlanError(f"{what} has an address, an email or an @name in it: links come from the items")
     return text
 
 
