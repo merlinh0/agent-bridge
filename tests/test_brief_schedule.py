@@ -208,6 +208,17 @@ def test_status_tells_whether_the_brief_will_come_and_what_the_last_run_did(mac)
             {"status": "sent", "message_id": 12, "lines": 9, "cost": 0.01, "layout": "by the model"},
             "sent (message 12, 9 lines, $0.0100)",
         ),
+        (
+            {
+                "status": "sent",
+                "message_id": 12,
+                "lines": 9,
+                "cost": 0.01,
+                "layout": "by the model",
+                "refused": [{"source": "linear", "tool": "whoami"}, {"source": "slack", "tool": "send_message"}],
+            },
+            "sent (message 12, 9 lines, $0.0100, the gate refused linear whoami, slack send_message)",
+        ),
     ],
 )
 def test_status_says_how_each_kind_of_run_ended(mac, record, text):

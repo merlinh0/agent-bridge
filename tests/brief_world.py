@@ -80,6 +80,11 @@ def item(
     }
 
 
+def refusal(server: str, tool: str) -> str:
+    """What the read-only gate (confirm_gate.ts) says when it refuses a call: the tool result omp keeps, word for word."""
+    return f"mcp__{server}_{tool} could send or change something, and this run only reads. Nothing was done."
+
+
 class World:
     """gh, omp and launchctl: `world(argv, env=…, timeout=…, cwd=…)` is a `brief_sources.Spawn`."""
 

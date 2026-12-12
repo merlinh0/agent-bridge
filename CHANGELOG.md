@@ -214,3 +214,6 @@
   error) keeps all of it behind a **Details** button, until the bot restarts, and in the bot's log; the line that says Auto
   gave up on several issues says how many, and **Details** lists them. A forge item whose apply failed or was stopped gets its
   buttons back as the keyboard Telegram takes, **Details** included.
+- Brief: a call the read-only gate refuses (a tool its server does not vouch for as a read, such as Linear's `whoami`) is no
+  longer a failed read: it is kept apart (`refused` in the run record, `brief status`, the dry run's footer) and no `⚠` line
+  follows. The Linear and Slack prompts give the identity they need without such a call.

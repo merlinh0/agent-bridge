@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from brief_world import GH, LINEAR_URL, NOW, OMP, World, item, pr
+from brief_world import GH, LINEAR_URL, NOW, OMP, World, item, pr, refusal
 from conftest import say
 
 from agent_bridge import agents, proc, server, store, tern
@@ -364,17 +364,65 @@ def test_an_empty_answer_after_a_failed_call_is_a_partial_read_and_not_nothing(s
     assert done.failure == "2 of 3 slack tool calls failed (the first: search_public_and_private: ratelimited)"
 
 
-def test_a_call_the_read_only_gate_refused_counts_as_failed_and_says_which(state):
-    # An attempted write in an unattended run is worth being told about: it is the sign of a message that gave the model orders.
-    refusal = "mcp__slack_send_message could send or change something, and this run only reads. Nothing was done."
+def test_a_call_the_read_only_gate_refused_is_recorded_apart_and_is_not_a_lost_read(state):
     world = World()
-    world.omp_errors["slack"] = [("send_message", refusal)]
+    world.omp_errors["slack"] = [("whoami", refusal("slack", "whoami"))]
 
     done = read_omp(world)
 
+    assert done.refused == ["whoami"]  # kept: an attempted write in an unattended run is worth knowing about
+    assert done.partial is False and done.failure is None  # but nothing the read looked for is missing
+
+
+def test_a_refusal_beside_a_call_that_failed_leaves_only_the_failed_call_in_the_failure(state):
+    world = World()
+    world.omp_errors["slack"] = [("whoami", refusal("slack", "whoami")), ("search_public", "ratelimited")]
+
+    done = read_omp(world)
+
+    assert done.refused == ["whoami"]
+    assert done.partial is True and done.failure == "1 of 2 slack tool calls failed (search_public: ratelimited)"
+
+
+def test_when_only_refused_calls_were_made_nothing_was_read_and_the_gate_is_named(state):
+    world = World()
+    world.omp_answers["slack"] = (0, "[]", 0.03, False)
+    world.omp_errors["slack"] = [("whoami", refusal("slack", "whoami")), ("whoami", refusal("slack", "whoami"))]
+
+    with pytest.raises(sources.SourceError, match=r"^no slack tool call worked: the read-only gate refused whoami$") as caught:
+        read_omp(world)
+
+    assert caught.value.cost == 0.03
+
+
+def test_only_the_gates_own_words_about_that_very_call_are_a_refusal(state):
+    world = World()
+    world.omp_errors["slack"] = [
+        ("search_public", "ratelimited: this run only reads. Nothing was done."),  # a server that quotes the words
+        ("search_public", refusal("slack", "send_message")),  # the words, about another call
+    ]
+
+    done = read_omp(world)
+
+    assert done.refused == []
     assert done.partial is True and done.failure.startswith(
-        "1 of 2 slack tool calls failed (send_message: mcp__slack_send_message could send"
+        "2 of 3 slack tool calls failed (the first: search_public: ratelimited"
     )
+
+
+def test_the_refusal_words_are_the_ones_the_gate_writes():
+    gate = sources.GATE.read_text(encoding="utf-8")
+
+    assert all(words in gate for words in sources.GATE_REFUSALS)  # one side changes, the other must follow
+    assert refusal("slack", "whoami") == f"mcp__slack_whoami{sources.GATE_REFUSALS[0]}"
+
+
+def test_the_prompts_give_the_identity_they_need_without_looking_the_user_up():
+    linear = sources.linear_prompt(NOW.date(), "Europe/Paris")
+    slack = sources.slack_prompt(NOW.date(), "Europe/Paris", 7)
+
+    assert 'assignee "me"' in linear and "whoami" in linear  # said to be refused, so that it is not tried
+    assert "slack_read_user_profile" in slack and "whoami" in slack
 
 
 def test_when_every_call_failed_nothing_was_read_and_the_first_error_is_named(state):

@@ -14,7 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from brief_world import CHAT, GH, NOW, OMP, World, item, layout_answer, pair, pr, prompt_items, write_prefs
+from brief_world import CHAT, GH, NOW, OMP, World, item, layout_answer, pair, pr, prompt_items, refusal, write_prefs
 from conftest import say
 from snapshot import check, render
 from test_brief_sources import make_agent, spend
@@ -252,6 +252,31 @@ def test_a_search_that_errored_makes_an_empty_answer_a_partial_read_never_nothin
     state = rig.state()
     assert state.ledger["slack"] == known and state.bookmarks["slack"] == "2026-12-10T10:00:00Z"  # nothing reported is dropped
     assert state.runs[DAY]["unavailable"] == [] and state.runs[DAY]["partial"] == ["slack"]
+
+
+def test_a_call_the_gate_refused_is_recorded_apart_and_never_ends_the_brief_with_a_warning(rig):
+    write_prefs({"linear": True})
+    blocked = item("linear", "NAB-12", "Fix login", "In Progress", False, "2026-12-11T05:00:00Z")
+    rig.world.omp_answers["linear"] = (0, json.dumps([blocked]), 0.02, True)
+    rig.world.omp_errors["linear"] = [("whoami", refusal("linear", "whoami"))]  # its read-only hint is false: the gate refuses it
+
+    rig.run()
+
+    assert rig.lines() == ["☀️ Friday Dec 11", "", "Moved without you", "• Fix login, in progress"]  # not a lost read: no ⚠ line
+    state = rig.state()
+    assert state.runs[DAY]["unavailable"] == [] and state.runs[DAY]["partial"] == []
+    assert state.runs[DAY]["refused"] == [{"source": "linear", "tool": "whoami"}]  # the record keeps what was refused
+    assert state.bookmarks["linear"] == "2026-12-11T05:00:00Z" and "NAB-12" in state.ledger["linear"]  # the read counts as whole
+
+
+def test_a_dry_run_says_what_the_gate_refused_and_that_it_is_not_a_lost_read(rig):
+    write_prefs({"linear": True})
+    rig.world.omp_errors["linear"] = [("whoami", refusal("linear", "whoami"))]
+
+    rig.run(dry_run=True)
+
+    assert "read-only gate refused (not a lost read): linear whoami" in rig.out
+    assert "read: linear 0 item(s)" in rig.out and not any("unavailable" in line for line in rig.out)
 
 
 def test_a_partial_read_shows_what_it_found_and_prunes_nothing_it_did_not_find(rig):

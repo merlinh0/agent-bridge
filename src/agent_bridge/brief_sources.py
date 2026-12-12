@@ -38,6 +38,11 @@ SOURCES = ("github", "slack", "linear", "agents")
 # What a phone makes tappable inside words: an email or an @mention (an `@`), a link (a scheme, `www.`, markdown's `](`), a
 # domain (a dot, then two letters or more: `secure-login.com`, and a file name such as `auth.py`, which Telegram links too).
 TAPPABLE = re.compile(r"@|://|\bwww\.|\]\(|[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}|\b[\w-]+(?:\.[\w-]+)+/", re.IGNORECASE)
+# What the read-only gate (confirm_gate.ts, judgeReadOnly) writes when it refuses a call, after the call's own tool name.
+GATE_REFUSALS = (
+    " could send or change something, and this run only reads. Nothing was done.",
+    " is not available in a read-only run. Nothing was done.",
+)
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,7 @@ class Read:
     failure: str | None = None  # why the source could not be read, in whole or in part: nothing is concluded from what is missing
     cost: float = 0.0  # USD an omp run spent
     partial: bool = False  # `items` is what was found, `failure` says what went wrong on the way: what is missing proves nothing
+    refused: list[str] = field(default_factory=list)  # tools the read-only gate refused: nothing looked for was lost with them
 
 
 class SourceError(RuntimeError):
@@ -306,6 +312,8 @@ def slack_prompt(today: date, zone: str, days: int) -> str:
         f"that mention the user, anywhere, and the direct messages (one to one or group) sent to the user, posted in the last {days} days,\n"
         "that the user has not answered (nothing they wrote after it in that conversation or thread). Nothing else: no other message\n"
         "of any channel.\n"
+        "The Slack tools act as the user: their user id is in the tool descriptions, and slack_read_user_profile with no user id\n"
+        "returns their own profile. Do not look the user up with whoami: it is refused in this run, and you do not need it.\n"
         + ANSWER.format(
             source="slack",
             id='"<channel id>:<message ts>", e.g. "D012AB3CD:1733900000.123456"',
@@ -323,6 +331,8 @@ def linear_prompt(today: date, zone: str) -> str:
         + f"Today is {today:%A} {today.isoformat()} ({zone}). Use the Linear tools to list the issues assigned to the user whose state\n"
         "is In Progress (a started state) or Blocked (a state or label named Blocked, or an unresolved blocking relation). Nothing else: no\n"
         "Backlog, Todo, Done or cancelled issue.\n"
+        'The user is "me": pass assignee "me" to the issue list. Do not look the user up with whoami: it is refused in this run,\n'
+        "and you do not need it.\n"
         + ANSWER.format(
             source="linear",
             id='the issue identifier, e.g. "NAB-123"',
@@ -403,6 +413,7 @@ class Calls:
 
     worked: int = 0
     failed: list[tuple[str, str]] = field(default_factory=list)  # (the tool, what it said) of each call that errored, in order
+    refused: list[str] = field(default_factory=list)  # the tools the read-only gate refused (GATE_REFUSALS): not failures
 
     def summary(self, server: str) -> str:
         """What failed, as one phrase: `1 of 8 linear tool calls failed (list_issues: …)`, or `every …` when none worked.
@@ -431,8 +442,9 @@ def mcp_calls(sessions: Path, server: str) -> Calls:
 
     A call that worked is the proof that the server was there to be read, which an empty answer cannot give (an omp that could
     not connect to it still answers). A call that errored is the proof that the answer may be missing what it looked for: a
-    search that was rate limited leaves an empty list that is not "nothing". The gate's own refusals error too, and count: a
-    write attempted in an unattended run is worth being told about.
+    search that was rate limited leaves an empty list that is not "nothing". The read-only gate's refusals error too, but a call
+    the model was not allowed to make loses nothing it looked for: they are kept apart (`refused`), for a write attempted in an
+    unattended run is worth knowing about.
     """
     prefix = "mcp__" + re.sub(r"_+", "_", re.sub(r"[^a-z0-9_]", "_", server.lower())).strip("_") + "_"
     calls = Calls()
@@ -450,7 +462,12 @@ def mcp_calls(sessions: Path, server: str) -> Calls:
             if message.get("isError") is False:
                 calls.worked += 1
             elif message.get("isError") is True:
-                calls.failed.append((name[len(prefix) :], clean(_said(message.get("content")), REASON_MAX)))
+                tool, said = name[len(prefix) :], _said(message.get("content"))
+                if any(said.strip() == name + words for words in GATE_REFUSALS):  # the gate's own words, about this very call
+                    if tool not in calls.refused:
+                        calls.refused.append(tool)
+                else:
+                    calls.failed.append((tool, clean(said, REASON_MAX)))
     return calls
 
 
@@ -459,7 +476,8 @@ def read_omp(
     thinking: str | None, budget: float,
 ) -> Read:  # fmt: skip
     """Slack or Linear, read by one omp run in print mode that can only read: the items, what it spent, and `partial` when a
-    call of the server's tools errored on the way (the answer may be missing what that call looked for). SourceError when the
+    call of the server's tools errored on the way (the answer may be missing what that call looked for). A call the gate refused
+    is not such an error: it is in `refused`, and nothing is missing for it. SourceError when the
     run fails, whatever it was told about the items.
 
     What keeps the run from writing, in layers: no built-in tool (`--tools ""`), only `server`'s MCP tools (`--only-mcp`), no
@@ -507,10 +525,12 @@ def read_omp(
         if not calls.worked:
             if calls.failed:
                 raise SourceError(calls.summary(server), cost)
+            if calls.refused:
+                raise SourceError(f"no {server} tool call worked: the read-only gate refused {', '.join(calls.refused)}", cost)
             raise SourceError(f"no {server} tool call worked (is its login still valid in omp?)", cost)
         if calls.failed:
-            return Read(items, calls.summary(server), cost, partial=True)
-    return Read(items, None, cost)
+            return Read(items, calls.summary(server), cost, partial=True, refused=calls.refused)
+    return Read(items, None, cost, refused=calls.refused)
 
 
 def ask_omp(
