@@ -210,3 +210,7 @@
   begins with `## User request (verbatim)` (the user's own words, every message that shaped the task, untranslated), and
   `start_agent` asks every caller to begin its task that way; an agent whose task has that section checks its final work
   against it, ask by ask, and says in its Report which are done.
+- Telegram: a line that has to cut its reason (a report that could not be read, why Auto could not hand something over, any
+  error) keeps all of it behind a **Details** button, until the bot restarts, and in the bot's log; the line that says Auto
+  gave up on several issues says how many, and **Details** lists them. A forge item whose apply failed or was stopped gets its
+  buttons back as the keyboard Telegram takes, **Details** included.

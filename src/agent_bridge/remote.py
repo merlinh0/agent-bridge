@@ -97,6 +97,7 @@ BUTTON_LABELS = {
     "ok": "Send",
     "no": "Cancel",
     "digest": "Details",
+    "why": "Details",
 }  # the rest: the action, capitalized
 AUTO_BUTTONS = ("autoon:", "autooff:")  # the callback data that the Auto toggle starts with
 CONFIRM_REQUEST = re.compile(r"([0-9a-f]{8})\.json")  # a desk agent's request file: its gate names it with 8 random hex digits
@@ -107,6 +108,8 @@ CONFIRM_PREVIEW = 1500  # …of which the start is shown, to say what it was
 CONFIRM_PART_MAX = 3900  # one message of a request: room under Telegram's limit for the line that a tap adds
 CONFIRM_GRACE_SECONDS = 60  # a request is cleared away this long after its gate stopped waiting for it
 MAX_ANSWERED = 100  # taps remembered, so that a second one on the same request cannot undo the first
+REASONS_KEPT = 40  # reasons a Details button can still show: the newest ones (unmeasured); the log has every one of them
+REASON_MAX = 4000  # characters of one reason kept for its button, a little under what one message holds; the log has all of it
 ANSWERS = {
     "send": "✅ Approved, sending now…",
     "cancel": "✅ Cancelled, nothing was sent",
@@ -397,6 +400,7 @@ class Bridge:
         self.approved: dict[str, tuple[int, str]] = {}  # request id → (message id, text) of an approved call that has not ended
         self.steward_failed: str | None = None  # why config.json's steward_auto could not be read: logged once
         self.auto_failed: dict[str, str] = {}  # agent name → why Auto could not hand it something over: said once per reason
+        self.reasons: dict[str, str] = {}  # digest of a cut reason → all of it, for its Details button: lost when the bot stops
         self.inbox_failed: str | None = None  # why forge's inbox could not be read: logged once
         self.ledger_due: dict[
             tuple[str, float], float
@@ -648,6 +652,8 @@ class Bridge:
             self._digest_details(argument, here)
         elif action == "details":
             self._item_details(argument, here)
+        elif origin is not None and action == "why":  # buttons only: the line they sit on heads the answer
+            self._why(argument, origin, here)
         elif origin is not None and action in ("autoon", "autooff"):  # buttons only: they act on the message they sit on
             self._toggle_auto(action == "autoon", argument, origin, here)
         elif origin is not None and action in ("approve", "reject"):  # buttons only, too
@@ -707,7 +713,8 @@ class Bridge:
         try:
             report = self.backend.report(name)
         except (RuntimeError, ValueError) as e:
-            self.say(self._head(name, "problem", "Its report could not be read: ", fit=str(e)), name)
+            head = self._head(name, "problem", "Its report could not be read: ")
+            self._explain(head, e, name, f"{name}: its report could not be read")
             return
         message = report.get("last_message") or ""
         if name == ORCHESTRATOR:
@@ -793,9 +800,38 @@ class Bridge:
         self.say(Message.line("done", what), here)
 
     def _problem(self, why: object, agent: str | None = None) -> None:
-        """What went wrong, as one line: ⚠, then the reason as a sentence."""
-        reason = clip(str(why), SUMMARY_MAX)
-        self.say(Message.line("problem", reason), agent)
+        """What went wrong, as one line: ⚠, then the reason as a sentence; the rest of a long one is behind Details."""
+        self._explain(Message.line("problem"), why, agent, "A problem told to the user")
+
+    def _explain(self, head: Message, why: object, agent: str | None, where: str) -> None:
+        """`head`, then the reason `why` as far as the rest of the line holds it. A reason that had to be cut is not lost: all of
+        it goes to the log, after `where`, and behind a Details button that sends it under the line (`_why`)."""
+        full = str(why).strip()
+        line = _inline(full)
+        room = max(LINE_MAX - len(head.text), 30)
+        message = head.add(clip(line, room))
+        if len(line) > room:
+            self.log(f"{where}: {line}")
+            message = message.row(*self._keep(full))
+        self.say(message, agent)
+
+    def _keep(self, text: str) -> list[dict]:
+        """Keep `text` for a Details button and return the button's row. The newest REASONS_KEPT stay, in memory only: a button
+        of an earlier run says so (`_why`). The key is the digest of the text, so that a restart never gives it to another one."""
+        key = hashlib.sha256(text.encode()).hexdigest()[:16]
+        shown = _visible(text)
+        self.reasons.pop(key, None)  # said again: it is the newest
+        self.reasons[key] = shown if len(shown) <= REASON_MAX else shown[:REASON_MAX] + "\n… (cut here: the log has all of it)"
+        while len(self.reasons) > REASONS_KEPT:
+            del self.reasons[next(iter(self.reasons))]
+        return _buttons(key, ("why",))
+
+    def _why(self, key: str, origin: dict, here: str | None) -> None:
+        """The Details button of a line that cut its reason: that line, then the whole text, as plain text."""
+        if (text := self.reasons.get(key)) is None:
+            raise ValueError("That text is gone: the bot was restarted. Its log has all of it.")
+        head = origin.get("text")
+        self.send(f"{head}\n\n{text}" if isinstance(head, str) and head else text, agent=here, previews=False)
 
     def _raw(self, text: str | None, empty: str, here: str | None) -> None:
         """What the user asked to see (a diff, a screen, a message), as it is; a line saying so when there is nothing."""
@@ -1161,7 +1197,8 @@ class Bridge:
             self._hand_over(name, pr, known, due)
         except (RuntimeError, ValueError, PermissionError) as e:
             if self.auto_failed.get(name) != str(e):  # once per distinct reason, not once a minute
-                self.say(self._head(name, "problem", fit=f"Auto could not hand it over: {_inline(e)}"), name)
+                head = self._head(name, "problem", "Auto could not hand it over: ")
+                self._explain(head, e, name, f"{name}: Auto could not hand it over")
             self.auto_failed[name] = str(e)
             return
         self.auto_failed.pop(name, None)
@@ -1179,10 +1216,20 @@ class Bridge:
 
     def _escalate(self, name: str, known: Shipped, issues: list[Issue]) -> None:
         """Say, once per issue, that Auto has used its attempts: the rest is the user's, with the buttons to retry."""
-        what = "; ".join(f"{i.label}, tried {known.attempts[i.key]}×" for i in issues)
+        tried = [f"{i.label}, tried {known.attempts[i.key]}×" for i in issues]
         actions = tuple(dict.fromkeys({"conflict": "mergebase", "ci": "fixci", "finding": "fix"}[i.kind] for i in issues))
-        buttons = _with_auto(_buttons(name, actions), name, known.auto, True)
-        self.say(self._head(name, "needs_you", "Needs you: ", fit=what).row(*buttons), name)
+        buttons = _buttons(name, actions)
+        head = self._head(name, "needs_you", "Needs you: ")
+        what = "; ".join(tried)
+        if len(what) <= max(LINE_MAX - len(head.text), 30):
+            head.add(what)
+        else:  # all of them do not fit a line: how many, and the list behind Details
+            counts = [known.attempts[i.key] for i in issues]
+            head.add(f"{len(issues)} issue{'' if len(issues) == 1 else 's'}, tried {min(counts)}×")
+            head.add(" or more" if max(counts) > min(counts) else "")
+            self.log(f"{name}: needs you: {what}")
+            buttons = [*buttons, *self._keep("\n".join(tried))]
+        self.say(head.row(*_with_auto(buttons, name, known.auto, True)), name)
         known.escalated = [*known.escalated, *(i.key for i in issues)]
         self._save()
 

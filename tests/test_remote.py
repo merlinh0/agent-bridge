@@ -162,6 +162,7 @@ class FakeAgents:
         self.to_orchestrator: list[str] = []
         self.to_agent: list[tuple[str, str]] = []
         self.agent_error: Exception | None = None  # what typing into an agent's session fails with
+        self.report_error: Exception | None = None  # what reading an agent's report fails with
         self.downloaded: list[str] = []
         self.speech: str | Exception = "ajoute un export CSV"
         self.shipped: list[str] = []
@@ -339,6 +340,8 @@ class FakeAgents:
         return self.speech
 
     def _report(self, name: str) -> dict:
+        if self.report_error:
+            raise self.report_error
         if name not in self.states:
             raise ValueError(f"unknown agent {name!r}")
         return {**self.states[name], **self.reports.get(name, {})}
@@ -3327,6 +3330,131 @@ def test_a_message_that_goes_back_to_its_buttons_after_a_stopped_apply_gets_ever
     tap(b, api, f"approve:{rid}")  # forge hangs, is stopped, and the answer is kept
 
     assert api.messages[posted] == text and api.markups[posted] == before  # not "Applying…", not without Details
+
+
+# ---------------------------------------------------------------- a reason longer than its line: all of it behind Details
+
+
+def press_in(b: Bridge, api: FakeApi, data: str, name: str) -> None:
+    """A tap on a button of the latest message, which is in `name`'s topic (Telegram says which topic a button's message is in)."""
+    update = tap_update(api, data, update_id=next(fresh_update))
+    update["callback_query"]["message"]["message_thread_id"] = api.topic_ids[name]
+    receive(b, api, update)
+
+
+def details_of(api: FakeApi) -> str:
+    """The callback data of the one Details button of the bot's latest message."""
+    (data,) = [d for d in api.last_buttons() if d.startswith("why:")]
+    assert [btn["text"] for row in api.last_markup() for btn in row if btn["callback_data"] == data] == ["Details"]
+    return data
+
+
+def test_a_report_that_cannot_be_read_keeps_its_whole_reason_behind_details_and_in_the_log(api, agents, settings):
+    log: list[str] = []
+    agents.set("fix-cache", "working", branch="agent/fix-cache")
+    b = bridge(api, agents, paired(settings), log)
+    agents.set("fix-cache", "idle", branch="agent/fix-cache")
+    reason = "git diff of agent/fix-cache failed (exit 128): bad revision 'origin/main...HEAD'. Run `git -C ~/work/app fetch`, then ask again."
+    agents.report_error = RuntimeError(reason)
+
+    b.tick()
+    b.tick()
+
+    (line,) = api.sent()
+    assert line.startswith("⚠ Its report could not be read: git diff of agent/fix-cache failed") and line.endswith("…")
+    assert len(line) <= 90 and "git -C" not in line  # the fix is what the line had to cut
+    assert any(reason in entry for entry in log)
+    snap("problem_cut", last(api))
+
+    press_in(b, api, details_of(api), "fix-cache")
+
+    assert api.sent()[-1] == f"{line}\n\n{reason}" and api.thread_of_last() == api.topic_ids["fix-cache"]
+    assert "reply_markup" not in last(api)
+
+    agents.report_error = RuntimeError("no such agent")  # a reason that fits its line needs no button
+    agents.set("fix-cache", "working", branch="agent/fix-cache")
+    b.tick()
+    agents.set("fix-cache", "idle", branch="agent/fix-cache")
+    b.tick()
+    assert api.sent()[-1] == "⚠ Its report could not be read: no such agent" and "reply_markup" not in last(api)
+
+
+def test_an_auto_failure_cut_to_a_line_keeps_all_of_its_reason_behind_details(api, agents, settings):
+    log: list[str] = []
+    clock = Clock()
+    b = listed_bridge(api, agents, settings, clock, log)
+    switch_on(b, api, agents)
+    agents.prs["fix-cache"] = pull_request(checks=[check("lint", "failure")])
+    reason = "fix-cache is starting and may be showing a dialog; typing now could answer it. Look at its tab, then tap Fix CI."
+    agents.agent_error = RuntimeError(reason)
+
+    minute(b, clock)
+    minute(b, clock)  # said once, not once a minute
+
+    (line,) = [s for s in api.sent() if s.startswith("⚠ Auto could not hand it over")]
+    assert len(line) <= 90 and line.endswith("…") and "tap Fix CI" not in line
+    assert any(reason in entry for entry in log)
+
+    press_in(b, api, details_of(api), "fix-cache")
+
+    assert api.sent()[-1] == f"{line}\n\n{reason}"
+
+
+def test_an_escalation_that_names_more_issues_than_a_line_holds_says_how_many_and_lists_them_behind_details(
+    api, agents, settings
+):
+    log: list[str] = []
+    clock = Clock()
+    b = listed_bridge(api, agents, settings, clock, log)
+    switch_on(b, api, agents)
+    red = lambda head: pull_request(
+        head=head, checks=[check("lint-and-format-every-package", "failure"), check("integration-tests-on-staging", "failure")]
+    )
+    agents.prs["fix-cache"] = red("h1")
+    minute(b, clock)
+    for head in ("h2", "h3", "h4"):  # it pushed, and CI is red again: three hand-overs, then the user's turn
+        agent_is(agents, "idle")
+        agents.prs["fix-cache"] = red(head)
+        minute(b, clock)
+
+    line = api.sent()[-1]
+    assert line == "🆘 Needs you: 2 issues, tried 3×"
+    buttons = api.last_buttons()
+    assert buttons[0] == "fixci:fix-cache" and buttons[1].startswith("why:") and buttons[2] == "autooff:fix-cache"
+    assert any("lint-and-format-every-package, tried 3×" in entry for entry in log)
+    snap("steward_escalation_many", last(api))
+
+    press_in(b, api, details_of(api), "fix-cache")
+
+    listed = "CI integration-tests-on-staging, tried 3×\nCI lint-and-format-every-package, tried 3×"  # the order they are handed over in
+    assert api.sent()[-1] == f"{line}\n\n{listed}"
+    snap("steward_escalation_details", last(api))
+
+
+def test_a_problem_longer_than_its_line_keeps_the_fix_it_ends_with_behind_details_until_the_bot_restarts(api, agents, settings):
+    b = bridge(api, agents, paired(settings))
+    reason = (
+        "Its confirmation gate did not load within 30 s, so its tab was closed and nothing was sent to the agent. "
+        "Run `omp -e /Users/someone-long/agent-bridge/src/agent_bridge/confirm_gate.ts` in a terminal to see why."
+    )
+    agents.agent_error = RuntimeError(reason)
+
+    receive(b, api, text_update(1, "/to fix-cache hello"))
+
+    line = api.sent()[-1]
+    assert line.startswith("⚠ Its confirmation gate did not load within 30 s") and line.endswith("…") and "omp -e" not in line
+    snap("problem_cut_long", last(api))
+    why = details_of(api)
+
+    press(b, api, why)
+
+    assert api.sent()[-1] == f"{line}\n\n{reason}"
+    snap("problem_details", last(api))
+
+    restarted = bridge(api, agents, settings)  # what was kept lives in the bot, not on disk: the log has the rest
+    press(restarted, api, why)
+
+    assert api.sent()[-1] == "⚠ That text is gone: the bot was restarted. Its log has all of it."
 
 
 def test_forge_missing_is_said_and_the_answer_is_kept(api, agents, settings):

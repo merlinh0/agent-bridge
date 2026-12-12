@@ -1,0 +1,3 @@
+⚠ Its confirmation gate did not load within 30 s, so its tab was closed and nothing was…
+
+Its confirmation gate did not load within 30 s, so its tab was closed and nothing was sent to the agent. Run `omp -e /Users/someone-long/agent-bridge/src/agent_bridge/confirm_gate.ts` in a terminal to see why.
