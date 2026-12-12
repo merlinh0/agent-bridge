@@ -77,6 +77,14 @@ class FakeApi:
             raise TelegramError(method, "HTTP 400: Bad Request: message thread not found", 400)
         if method in ("sendMessage", "editMessageText") and len(params["text"]) > 4096:
             raise TelegramError(method, "HTTP 400: Bad Request: message is too long", 400)
+        if "reply_markup" in params:  # Telegram takes an array of rows, each an array of buttons: a bare row is refused
+            rows = params["reply_markup"]["inline_keyboard"]
+            if not (isinstance(rows, list) and all(isinstance(row, list) for row in rows)):
+                raise TelegramError(
+                    method,
+                    'HTTP 400: Bad Request: field "inline_keyboard" of the InlineKeyboardMarkup should be an Array of Arrays',
+                    400,
+                )
         self.calls.append((method, params))
         if method == "getFile":
             return {"file_id": params["file_id"], "file_path": f"voice/{params['file_id']}.oga"}
@@ -3305,6 +3313,20 @@ def test_the_other_button_of_an_answered_but_unapplied_item_is_refused_and_the_f
     assert api.sent()[-1] == "⚠ Already answered approve and not applied yet: tap Approve to finish it."
     assert (agents.inbox / f"{rid}.answer").read_text() == "approve" and agents.applied == [rid]
     assert posted in api.markups
+
+
+@pytest.mark.parametrize("body", ["Seen in PR #12 and PR #19.", ""])
+def test_a_message_that_goes_back_to_its_buttons_after_a_stopped_apply_gets_every_button_it_had(api, agents, settings, body):
+    agents.forge_mode, agents.apply_timeout = "hang", 0.3
+    b = forge_bridge(api, agents, settings)
+    rid, posted, text = posted_item(b, api, agents, body=body)
+    before = api.markups[posted]
+    details = [f"details:{rid}"] if body else []  # Details only where there is a body to show
+    assert [button["callback_data"] for row in before for button in row] == [f"approve:{rid}", f"reject:{rid}", *details]
+
+    tap(b, api, f"approve:{rid}")  # forge hangs, is stopped, and the answer is kept
+
+    assert api.messages[posted] == text and api.markups[posted] == before  # not "Applying…", not without Details
 
 
 def test_forge_missing_is_said_and_the_answer_is_kept(api, agents, settings):

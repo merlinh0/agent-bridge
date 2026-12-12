@@ -1519,11 +1519,7 @@ class Bridge:
     def _post_item(self, item: inbox.Item) -> None:
         """The title as one line, with Approve and Reject when the item has actions and Details when it has a body. Recorded as
         posted once it is sent, with the digest of what was shown (title and body: the answer applies to both)."""
-        buttons = [
-            *(_buttons(item.id, item.actions) if item.actions else []),
-            *(_buttons(item.id, ("details",)) if item.body.strip() else []),
-        ]
-        self.say(self._item_head(item).row(*buttons), FORGE_TOPIC, limit=INBOX_PART_MAX)
+        self.say(self._item_head(item).row(*_item_buttons(item)), FORGE_TOPIC, limit=INBOX_PART_MAX)
         self.settings.inbox[item.id] = item.digest
         self._save()
 
@@ -1646,8 +1642,9 @@ class Bridge:
                 f"⚠ {clip(_inline(error), SUMMARY_MAX)}. Your answer is kept: tap {action.capitalize()} again to retry.",
                 True,
             )
-            try:
-                buttons = _buttons(rid, inbox.read_item(directory, rid).actions)
+            try:  # the one row the item was posted with, as a keyboard: Telegram takes rows of buttons, not a bare row
+                row = _item_buttons(inbox.read_item(directory, rid))
+                buttons = [row] if row else None
             except (inbox.ItemError, OSError):  # gone or unreadable now: the message goes back without buttons
                 buttons = None
         else:
@@ -1752,6 +1749,11 @@ class Bridge:
 def _buttons(name: str, actions: tuple[str, ...]) -> list[dict]:
     """One row of buttons: each sends its action and `name` back when it is tapped."""
     return [{"text": BUTTON_LABELS.get(action, action.capitalize()), "callback_data": f"{action}:{name}"} for action in actions]
+
+
+def _item_buttons(item: inbox.Item) -> list[dict]:
+    """The one row of a forge item's message: Approve and Reject when it has actions, Details when it has a body to show."""
+    return _buttons(item.id, (*item.actions, *(("details",) if item.body.strip() else ())))
 
 
 def _auto_button(name: str, on: bool) -> dict:
