@@ -453,7 +453,7 @@ def test_the_digest_reports_last_week_against_the_one_before():
     text = ledger.digest(entries, paris("2026-12-14", 9), ["fix-cache", "desk"])
 
     assert text.splitlines() == [
-        "📊 Week 2026-W50 (07 Dec to 13 Dec)",
+        "🤖 Week 2026-W50 (07 Dec to 13 Dec)",
         "Merged PRs: 2 (week before: 1)",
         "Cost per merged PR: $6.00 (week before: $1.00)",
         "Fix share of merged: 50% (1 of 2) (week before: 0%)",
@@ -471,3 +471,35 @@ def test_a_quiet_week_still_gets_a_short_honest_digest():
 
     assert 6 <= len(lines) <= 10
     assert "Cost per merged PR: n/a (week before: n/a)" in lines and "Waiting on you: nothing" in lines
+
+
+def test_the_digest_line_says_the_week_in_one_sentence_and_who_waits():
+    in_week = lambda day: f"2026-12-{day:02d}T10:00:00Z"
+    entries = [
+        line("a", cost=2.0, closed=in_week(8)),
+        line("b", cost=4.5, closed=in_week(9)),
+        line("e", cost=9.0, closed=in_week(14)),
+    ]
+    now = paris("2026-12-14", 9)
+
+    assert ledger.digest_line(entries, now, 0) == "Last week: 2 PRs merged, $6.50 spent"
+    assert ledger.digest_line(entries, now, 1) == "Last week: 2 PRs merged, $6.50 spent; 1 agent waits for you"
+    assert ledger.digest_line(entries[:1], now, 3) == "Last week: 1 PR merged, $2.00 spent; 3 agents wait for you"
+
+
+def test_a_quiet_week_and_a_week_with_nothing_merged_say_so_and_no_cost_means_no_spend():
+    now = paris("2026-12-14", 9)
+    abandoned = line("c", outcome="abandoned", cost=3.1, closed=None, ended=paris("2026-12-10", 12))
+    unpriced = line("d", outcome="abandoned", cost=None, closed=None, ended=paris("2026-12-10", 12))
+
+    assert ledger.digest_line([], now, 0) == "Last week: no agent ran"
+    assert ledger.digest_line([abandoned], now, 0) == "Last week: no PR merged, $3.10 spent"
+    assert ledger.digest_line([unpriced], now, 0) == "Last week: no PR merged"
+
+
+def test_the_week_a_digest_was_posted_under_gives_back_the_same_week():
+    posted = paris("2026-12-14", 9)
+    assert ledger.week_start(ledger.week_key(posted)) == posted
+    assert ledger.week_start("2026-W53") == paris("2026-12-28", 9)  # a 53-week year
+    with pytest.raises(ValueError):
+        ledger.week_start("2026-W54")

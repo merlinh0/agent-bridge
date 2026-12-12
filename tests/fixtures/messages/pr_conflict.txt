@@ -1,0 +1,2 @@
+⚠ Conflicts with main
+buttons: [Merge base] [Auto: off]

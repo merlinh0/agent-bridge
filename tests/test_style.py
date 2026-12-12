@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from snapshot import render
+from snapshot import FIXTURES, contract, render
 
 from agent_bridge import style
 from agent_bridge.style import EMOJI, Message, bold, clip, link, pr_label, utf16
@@ -81,3 +81,58 @@ def test_words_for_a_link_or_bold_are_required_and_a_kind_must_be_in_the_set():
 def test_a_pull_request_is_its_title_else_repo_and_number_and_never_the_owner(repo, number, title, label):
     assert pr_label(repo, number, title) == label and "acme/" not in label
     assert len(label) <= style.PR_TITLE_MAX
+
+
+# ---------------------------------------------------------------- the contract, held against every message snapshot
+
+SNAPSHOTS = sorted(FIXTURES.glob("*.txt"))
+
+
+def test_every_kind_of_message_the_contract_names_has_a_snapshot():
+    names = {path.stem for path in SNAPSHOTS}
+    assert names >= {
+        "agent_finished",
+        "agent_warning",
+        "agent_started",
+        "pr_opened",
+        "pr_ci_red",
+        "pr_findings",
+        "pr_merged",
+        "pr_conflict",
+        "steward_escalation",
+        "forge_card",
+        "desk_confirmation",
+        "weekly_digest",
+    }
+
+
+@pytest.mark.parametrize("path", SNAPSHOTS, ids=lambda path: path.stem)
+def test_a_message_keeps_the_contract(path):
+    assert contract(path.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(
+    ("shown", "broken"),
+    [
+        ("Finished its work.\n", "does not start with one of the nine emoji"),
+        ("🟣 PR merged\n", "does not start with one of the nine emoji"),
+        ("✅ " + "word " * 20 + "\n", "over 90"),
+        ("✅ PR merged: [Fix](https://github.com/acme/web/pull/1) https://github.com/acme/web/pull/1\n", "writes an address out"),
+        ("🔀 Opened ⏳ now\n", "uses emoji outside the set: ⏳"),
+        ("✅ fix-cache finished its turn\n", "jargon 'finished its turn'"),
+        ("⚠ Failed: no transcript yet\n", "jargon 'transcript'"),
+        ("🔀 Opened acme/web#12\n", "names a pull request with its owner"),
+    ],
+)
+def test_the_contract_check_catches_what_it_is_there_to_catch(shown, broken):
+    assert any(broken in problem for problem in contract(shown))
+
+
+def test_a_link_and_a_button_may_hold_an_address_and_the_words_before_a_link_are_what_counts_for_the_length():
+    shown = (
+        "🔀 Draft PR opened: ["
+        + "a long title " * 8
+        + "](https://github.com/acme/web/pull/1)\nbuttons: [Preview](https://x.example)\n"
+    )
+
+    assert contract(shown) == []

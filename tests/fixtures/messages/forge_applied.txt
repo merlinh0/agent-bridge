@@ -1,0 +1,3 @@
+📋 Add checklist item: money in floats
+
+✅ added to checklist.yml in the profile

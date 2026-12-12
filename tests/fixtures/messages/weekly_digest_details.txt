@@ -1,0 +1,9 @@
+🤖 Week 2026-W50 (07 Dec to 13 Dec)
+Merged PRs: 2 (week before: 0)
+Cost per merged PR: $3.00 (week before: n/a)
+Fix share of merged: 0% (0 of 2) (week before: n/a)
+Spend: $6.00 over 2 agents, 0 abandoned
+Costliest agents:
+  1. b $4.00 (merged)
+  2. a $2.00 (merged)
+Waiting on you: fix-cache

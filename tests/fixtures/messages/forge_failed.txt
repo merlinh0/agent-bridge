@@ -1,0 +1,3 @@
+📋 Add eval case: refunds in euros
+
+⚠ forge could not apply it: the profile has uncommitted changes · forge: error: the profile has uncommitted changes (exit 1). To retry, run on the Mac: forge inbox apply ab00000000000002

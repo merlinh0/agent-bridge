@@ -98,8 +98,9 @@ class Message:
         return self
 
     def row(self, *buttons: dict) -> Message:
-        """Add a row of inline buttons under the message."""
-        self.buttons.append(list(buttons))
+        """Add a row of inline buttons under the message; no buttons, no row (Telegram refuses an empty one)."""
+        if buttons:
+            self.buttons.append(list(buttons))
         return self
 
     def params(self) -> dict:

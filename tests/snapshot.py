@@ -8,9 +8,25 @@ A snapshot is the review artifact. It shows a message as the phone does: bold wo
 from __future__ import annotations
 
 import os
+import re
+import unicodedata
 from pathlib import Path
 
+from agent_bridge.style import EMOJI, LINE_MAX
+
 FIXTURES = Path(__file__).parent / "fixtures" / "messages"
+ALLOWED = {c for c in "".join(EMOJI.values()) if unicodedata.category(c) == "So"} | {"👀"}  # 👀 is a reaction, named in the help
+JARGON = (
+    "finished its turn",
+    "waiting_on_user",
+    "typed into",
+    "capture_screen",
+    "transcript",
+    "idle",
+    "envoyer",
+    "annuler",
+    "approuv",
+)
 
 
 def render(params: dict) -> str:
@@ -44,3 +60,28 @@ def check(name: str, params: dict) -> str:
     assert path.exists(), f"no snapshot {path.name}: run with UPDATE_SNAPSHOTS=1 to write it, then read it"
     assert shown == path.read_text(encoding="utf-8"), f"{path.name} changed: run with UPDATE_SNAPSHOTS=1 and read the diff"
     return shown
+
+
+def contract(shown: str) -> list[str]:
+    """What a rendered message breaks of the contract in style.py: nothing, for an empty list.
+
+    It starts with one of the nine emoji and its first sentence (up to the first link) fits LINE_MAX; no address is written out
+    (a link rides on words); no emoji outside the set; none of the words a phone reader should never meet; no `owner/repo#N`.
+    """
+    lines = [line for line in shown.splitlines() if not line.startswith("buttons: ")]
+    text = re.sub(r"\]\([^)]*\)", "]", "\n".join(lines))  # the address behind a link is not read
+    first = text.split("\n")[0]
+    sentence = first.replace("**", "").split("[")[0]
+    problems = []
+    if not first.startswith(tuple(EMOJI.values())):
+        problems.append("does not start with one of the nine emoji")
+    if len(sentence) > LINE_MAX:
+        problems.append(f"its first sentence is {len(sentence)} characters, over {LINE_MAX}")
+    if re.search(r"https?://", text):
+        problems.append("writes an address out instead of putting the link on words")
+    if outside := {c for c in text if unicodedata.category(c) == "So"} - ALLOWED:
+        problems.append(f"uses emoji outside the set: {''.join(sorted(outside))}")
+    problems += [f"uses the jargon {word!r}" for word in JARGON if word in text.lower()]
+    if re.search(r"[\w.-]+/[\w.-]+#\d+", text):
+        problems.append("names a pull request with its owner")
+    return problems

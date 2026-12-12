@@ -1,0 +1,2 @@
+📋 Add checklist item: money in floats
+buttons: [Approve] [Reject] [Details]

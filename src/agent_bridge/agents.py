@@ -118,12 +118,16 @@ def observe(t: dict, blocks: dict[int, dict]) -> Observation:
         status["adopted"] = True
     if t.get("shipped_at"):
         status["shipped_at"] = t["shipped_at"]
+    # `warning` is for the orchestrator (it names the tools to use); `alert` says the same on a phone, in plain words.
     if state == "working" and age is not None and age > STALL_SECONDS:
         status["warning"] = "no transcript activity for a while: may be waiting on an approval or dialog (see capture_screen)"
+        status["alert"] = "No activity for a while: it may be waiting for you"
     elif state == "starting" and time.time() - t.get("sent_at", t["created_at"]) > STARTUP_SECONDS:
         status["warning"] = "no transcript yet: check capture_screen (startup dialog, login, trust prompt?)"
+        status["alert"] = "It has not started yet: its tab may be waiting for you"
     elif state not in BUSY and transcripts.last_turn_failed(messages):
         status["warning"] = "the last turn ended on an error or was aborted; the last message predates it (see capture_screen)"
+        status["alert"] = "Its last turn ended on an error"
     return Observation(status, messages, path)
 
 

@@ -27,7 +27,7 @@
 - Telegram: a delivered message, typed or spoken, gets a 👀 reaction instead of a reply.
 - Telegram: one topic per agent in the bot's private chat (falls back to a single chat when Telegram refuses
   topics). Writing in an agent's topic talks to that agent, and `/report`, `/diff`, `/screen` there need no name.
-  Messages are short: a finished agent is one line (`✅ name: summary · 3 files +40 −2`) with Report / Diff /
+  Messages are short: a finished agent is one line (`✅` and the first line of its Report) with Report / Diff /
   Screen buttons; an orchestrator reply over 500 characters is cut, with a More button for the rest.
 - The orchestrator writes each agent's task as a brief (goal, context, constraints, done when, verify with,
   out of scope) from the request, the user's answers and the repository, and picks the tier for the difficulty.
@@ -48,8 +48,8 @@
   pull request as the same account. Without a gh login for the account, the agent does not start.
 - Telegram follows a shipped agent's pull request, reading the newest one of its branch in the repository (not a
   fork's, not one closed before the last shipping) with `gh`: one agent per check, once a minute each, every five
-  minutes while `gh` keeps failing. It posts one line in the agent's topic per change: opened (PR and Preview
-  buttons), preview ready, CI green or red (Fix CI), new comments from Cursor Bugbot or Naboo's AI Review (Fix), merged or closed. Fix and Fix
+  minutes while `gh` keeps failing. It posts one line in the agent's topic per change: opened (`🔀 Draft PR opened: <title>`
+  with a Preview button), preview ready, CI passed or failed (Fix CI), new comments from Cursor Bugbot or Naboo's AI Review (Fix), merged or closed. Fix and Fix
   CI type the findings into the agent's session as review findings to weigh, with a request to fix what is real and
   push to the same branch. What was announced is kept in `telegram.json`, so a restart does not repeat it.
 - Screenshots for front-end work: each agent saves PNGs of the views it changed, at desktop and mobile width, in
@@ -64,14 +64,15 @@
   description of it says it does not write (read-only hint not `false`) and its name starts with a read verb (or is
   HubSpot's `tool_guidance`); an unknown first word, a read that goes on to write (`get_or_insert_row`) and a name
   with no description to go by ask.
-  Every other MCP call waits until you tap **Envoyer** in Telegram, and so does a `read`, `grep` or `glob` of a web
+  Every other MCP call waits until you tap **Send** in Telegram, and so does a `read`, `grep` or `glob` of a web
   address or any other non-local target. Any other tool is refused, omp's `report_issue` (Auto-QA upload) included,
   which is also switched off. A web search runs at once, and its query leaves the machine.
-- The bot posts the whole call in the agent's topic with Envoyer / Annuler buttons: nothing is cut (long calls come
+- The bot posts the whole call in the agent's topic with Send / Cancel buttons: nothing is cut (long calls come
   as several messages, the buttons under the last), nested arguments and those past the twentieth included. Over
-  12 000 characters only Annuler is offered. Characters that draw nothing (zero-width, bidirectional, tag, variation
-  selector, controls) show as `⟨U+XXXX⟩`, and links are not previewed. The message says ✅ Approuvé or 🚫 Annulé at your
-  tap, then ✅ Envoyé or ⚠ Échec once the call has ended (the gate records it in `<id>.result`), or ⌛ Expired. A
+  12 000 characters only Cancel is offered. Characters that draw nothing (zero-width, bidirectional, tag, variation
+  selector, controls) show as `⟨U+XXXX⟩`, and links are not previewed. The headline is `🆘 Needs your OK: slack · send
+  message`; at your tap a line says ✅ Approved, sending now… or ✅ Cancelled, nothing was sent, then ✅ Sent or ⚠ Failed once
+  the call has ended (the gate records it in `<id>.result`), or ⚠ Expired. A
   cancelled call is not retried; no answer in 30 minutes, a stopped bot or any error refuses the call.
 - A desk agent gets its task only once its gate has loaded: the task is typed into the tab after the gate wrote
   `<agent>.ready`, never put on the command line, and a gate that does not load within 30 seconds closes the tab and
@@ -79,7 +80,7 @@
   tab; otherwise the session is resumed in a new tab first.
 - The orchestrator sends anything outside a repository (Slack, Linear, HubSpot, the web) to one desk agent named
   `desk`. Node tests for the gate run in CI (`node --test tests/ts/*.test.ts`).
-- Steward, on the pull request follow-up: a `⚠ PR #123 conflicts with main` line with a **Merge base** button when GitHub reports
+- Steward, on the pull request follow-up: a `⚠ Conflicts with main` line with a **Merge base** button when GitHub reports
   a conflict with the base branch (unknown, while GitHub works it out, is not "no conflict"), then `✅ No conflicts with main
   any more`. Merge base types into the agent's session: fetch and merge the base (never rebase, never force-push), resolve the
   conflicts keeping the intent of both sides, run the repository's checks, push to the same branch; if the two intents cannot both
@@ -88,16 +89,17 @@
   for repositories listed in `steward_auto` in `config.json`: a conflict, red CI and new Bugbot or AI Review comments are then handed
   to an idle agent without a tap, as the buttons do, one request per check (conflict, then CI, then comments), and a conflict or CI
   failure once per head commit (a base branch that moves on does not ask again for the same head commit). Each issue (conflict by base commit, check by name, finding by reviewer, file and title) is handed
-  over three times at most, taps counted and never reset, then one `🆘 needs you: CI lint, tried 3×` line; a tap after that says how
+  over three times at most, taps counted and never reset, then one `🆘 Needs you: CI lint, tried 3×` line; a tap after that says how
   many times it was tried. Taking a repository off `steward_auto`, or an unreadable list, turns Auto off. When the agent's checkout
   has `.claude/skills/steward/SKILL.md`, every request tells the agent to read it first. The switch, attempts and hand-overs are
   kept in `telegram.json` and dropped with the agent. `pr_status` also reports the pull request's head, base and conflict state.
 - forge's inbox on the phone: the items forge leaves in `inbox/` of its state directory (`$XDG_STATE_HOME/forge`, else
-  `~/.local/state/forge`: where forge writes it) are posted once each in a `forge` topic, the title in bold (an entity,
-  never markup) and the body as plain text, hidden characters shown as `⟨U+XXXX⟩`, links not previewed, with **Approve** and
-  **Reject** when the item has actions. A tap checks the item is what was shown (a rewritten one is posted again and nothing is
-  applied), writes `<id>.answer`, runs `forge inbox apply <id>` from the home directory in the background (the message says ⏳ applying… and the bot keeps
-  answering; one apply per item, 10 minutes at most, then it is stopped with what it started) and edits the message with ✅ / 🚫
+  `~/.local/state/forge`: where forge writes it) are posted once each in a `forge` topic as one title line (`📋 Add checklist
+  item: money in floats`; ⚠ for an alert, 💬 for a report), with **Approve** and **Reject** when the item has actions and
+  **Details** when it has a body, which posts the body as plain text (hidden characters shown as `⟨U+XXXX⟩`, links not previewed).
+  A tap checks the item still holds what was posted (a rewritten one is posted again and nothing is
+  applied), writes `<id>.answer`, runs `forge inbox apply <id>` from the home directory in the background (the message says 🤖 Applying… and the bot keeps
+  answering; one apply per item, 10 minutes at most, then it is stopped with what it started) and edits the message with ✅
   and forge's message, or ⚠ with its message, exit code and last stderr line. A bot stopped meanwhile (Ctrl-C, SIGTERM, SIGHUP) stops forge with it, and
   the next one shows forge's result if it wrote one, else ⚠ with how to retry, and the buttons come back; a bot killed outright leaves
   forge running, which the next one finds with `pgrep` and waits for instead of starting a second apply. An applied item shows its outcome again, an answered but unapplied one keeps its buttons for a retry, and items are read
@@ -113,7 +115,8 @@
   `agent-bridge ledger [--since DAY] [--until DAY] [--format md|json]` prints per-agent and per-merged-PR cost and time,
   cost per merged PR, the fix share of merged PRs and the agents abandoned (Europe/Paris days, `[since, until)`).
 - Telegram: a weekly digest in the main thread, once per ISO week (Monday from 09:00 Europe/Paris, or the first start that
-  week): merged PRs, cost per merged PR against the week before, fix share, the three costliest agents, agents waiting
+  week): one line (`🤖 Last week: 4 PRs merged, $12.40 spent; 2 agents wait for you`) and a **Details** button for merged PRs,
+  cost per merged PR against the week before, fix share, the three costliest agents, agents waiting
   on you. `pr_status` now also returns the pull request's `title` and `closed_at`.
 - `agent-bridge brief run | install | remove | status`: a daily brief on Telegram, from a launchd job that needs neither the bot
   nor Tern. Weekdays at 08:30 (Europe/Paris) by the template `install` writes to `~/.agent-bridge/brief.json` (which the job never
@@ -156,7 +159,7 @@
   The launchd environment now also carries `AGENT_BRIDGE_TERN`, `_TERN_SESSION`, `_CLAUDE`, `_OVNFS`, `_FORGE`, `_ISOLATION`,
   `_OMP_SESSIONS`, `CLAUDE_CONFIG_DIR` and `XDG_STATE_HOME` when the installing shell sets them, for the brief's job as well.
 - The bot no longer stops listening when Tern is not open (a launchd job starts before the user has opened it): `poll()` ran `tick()`
-  before handling the updates, `tick()` raised, the offset never advanced and every message, forge tap and Envoyer tap was fetched
+  before handling the updates, `tick()` raised, the offset never advanced and every message, forge tap and Send tap was fetched
   again and dropped until Tern came back, then all ran stale. `tern.scan` and `spawn_tab` raise `TernClosed` when Tern cannot be reached
   or has no window; the bot logs the outage once (and once when it is over), still handles the updates, answers what needs Tern with
   `⚠ Tern is not open: …`, and does not announce the agents it finds when Tern opens (a bot started with Tern closed takes them as its
@@ -176,3 +179,18 @@
   line to the renamed copy. It happens only when the job's stdout is that file, a log that cannot be copied is left whole, and nothing
   caps it between two starts. `telegram install` now reads only the part of the log written since it began, not the whole file at
   each of its polls.
+- Every Telegram message is built to be read on a phone in a second (`style.py`): one emoji from a fixed set of nine (✅ done,
+  ⚠ problem, 🆘 needs you, 🔀 pull request, 💬 message, 📋 ticket, 🤖 agent, 👉 first thing, ☀️ brief header) and one short
+  English sentence (about 90 characters before a link). Details are behind a button (Report, Details, Prompt), links ride on
+  words (never a raw URL), a pull request is its title or `repo#N` (never `owner/repo`), there are no state names, and an agent's
+  name is in bold only outside its own topic. `tests/fixtures/messages/` holds the exact text each kind of message renders to,
+  and a test holds every one of them to these rules (`UPDATE_SNAPSHOTS=1` rewrites them: read the diff). Wording changes:
+  a finished line drops the diffstat (the Diff button has it), Steward lines read `🤖 Auto: fixing CI: lint (try 1 of 3)`,
+  desk requests start with `🆘 Needs your OK:` and have Send / Cancel buttons (were Envoyer / Annuler), a forge card is one
+  title line with a Details button, and the weekly digest is one line with Details. An agent's status carries a plain `alert`
+  next to the technical `warning`.
+- A new agent is announced in its topic (`🤖 Started: <goal>`) with a **Prompt** button that sends the whole task as plain
+  text, read from the agent's stored record, so it works after a restart. Agents present when the bot starts, the orchestrator
+  and adopted sessions are not announced; the announced ones are kept in `telegram.json`. Every brief the orchestrator writes
+  begins with `## User request (verbatim)` (the user's own words, every message that shaped the task, untranslated), and every
+  agent checks its final work against it, ask by ask, and says in its Report which are done.

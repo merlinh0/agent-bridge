@@ -29,7 +29,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import accounts, agents, models, proc, remote, store, telegram
+from . import accounts, agents, models, proc, remote, store, style, telegram
 from . import brief_sources as sources
 from .brief_sources import SOURCES, Item, Read, SourceError, clean, parse_time
 
@@ -317,8 +317,8 @@ def _assemble(parts: list[tuple[str, tuple[int, int, str] | None]]) -> tuple[str
             entities.append(
                 {
                     "type": "text_link",
-                    "offset": remote._utf16(text) + remote._utf16(part[:start]),
-                    "length": remote._utf16(part[start : start + length]),
+                    "offset": style.utf16(text) + style.utf16(part[:start]),
+                    "length": style.utf16(part[start : start + length]),
                     "url": url,
                 }
             )

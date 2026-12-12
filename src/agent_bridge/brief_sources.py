@@ -17,7 +17,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import agents, proc, remote, store, tern, transcripts, usage
+from . import agents, proc, remote, store, style, tern, transcripts, usage
 
 MAX_COST_EXIT = 3  # omp -p exits 3 when --max-cost stopped it
 GATE = Path(__file__).with_name("confirm_gate.ts")
@@ -69,7 +69,7 @@ class SourceError(RuntimeError):
 
 def clean(text: object, limit: int) -> str:
     """`text` from outside as one visible line: hidden characters shown as their code point, controls gone, cut to `limit`."""
-    return remote._clip(remote._inline(remote._visible(str(text))), limit)
+    return style.clip(remote._inline(remote._visible(str(text))), limit)
 
 
 def parse_time(value: object) -> datetime | None:

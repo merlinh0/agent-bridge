@@ -1,0 +1,2 @@
+⚠ Stopped: its tab was closed
+buttons: [Report] [Diff] [Screen]

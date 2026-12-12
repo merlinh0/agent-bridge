@@ -346,22 +346,53 @@ def week_key(now: float) -> str:
     return f"{year}-W{week:02d}"
 
 
+def _due_at(monday: date) -> float:
+    """When the digest is due in the ISO week that starts on `monday`: 09:00 Paris."""
+    return datetime.combine(monday, datetime.min.time(), PARIS).replace(hour=DIGEST_HOUR).timestamp()
+
+
 def digest_due(now: float, posted: str) -> str | None:
     """The week key to post the digest under, or None: already posted this ISO week, or it is Monday before 09:00 Paris."""
     key = week_key(now)
-    start = datetime.combine(_monday(now), datetime.min.time(), PARIS).replace(hour=DIGEST_HOUR)
-    return key if key != posted and now >= start.timestamp() else None
+    return key if key != posted and now >= _due_at(_monday(now)) else None
+
+
+def week_start(key: str) -> float:
+    """When the digest posted under the week key `2026-W51` was due: the Monday of that ISO week, 09:00 Paris.
+    ValueError for a week that does not exist."""
+    year, _, week = key.partition("-W")
+    return _due_at(date.fromisocalendar(int(year), int(week), 1))
+
+
+def _last_weeks(entries: list[dict], now: float) -> tuple[date, list[dict], list[dict]]:
+    """(the Monday that ended the last full ISO week, the agents counted in it, those counted in the week before)."""
+    monday = _monday(now)
+    bounds = [day_start(monday - timedelta(days=d)) for d in (14, 7, 0)]
+    return monday, select(entries, bounds[1], bounds[2]), select(entries, bounds[0], bounds[1])
+
+
+def digest_line(entries: list[dict], now: float, waiting: int) -> str:
+    """The last full week in one sentence for a phone: what merged, what the agents cost, and how many of them wait for the user.
+    `digest` has the figures."""
+    t = totals(_last_weeks(entries, now)[1])
+    if not t["agents"]:
+        said = "no agent ran"
+    else:
+        said = f"{t['merged']} PR{'' if t['merged'] == 1 else 's'} merged" if t["merged"] else "no PR merged"
+        if t["uncosted"] < t["agents"]:  # none of the agents has cost data: there is nothing to say about spend
+            said += f", {_usd(t['cost_usd'])} spent"
+    if waiting:
+        said += f"; {waiting} agent{' waits' if waiting == 1 else 's wait'} for you"
+    return f"Last week: {said}"
 
 
 def digest(entries: list[dict], now: float, waiting: list[str]) -> str:
     """The last full ISO week against the one before it, in 7 to 10 lines. `waiting`: agents that need the user."""
-    monday = _monday(now)
-    bounds = [day_start(monday - timedelta(days=d)) for d in (14, 7, 0)]
-    last, before = select(entries, bounds[1], bounds[2]), select(entries, bounds[0], bounds[1])
+    monday, last, before = _last_weeks(entries, now)
     this, prior = totals(last), totals(before)
     first = monday - timedelta(days=7)
     iso = first.isocalendar()
-    lines = [f"📊 Week {iso.year}-W{iso.week:02d} ({first:%d %b} to {monday - timedelta(days=1):%d %b})"]
+    lines = [f"🤖 Week {iso.year}-W{iso.week:02d} ({first:%d %b} to {monday - timedelta(days=1):%d %b})"]
     lines.append(f"Merged PRs: {this['merged']} (week before: {prior['merged']})")
     per, was = this["cost_per_merged_pr"], prior["cost_per_merged_pr"]
     lines.append(f"Cost per merged PR: {_usd(per)} (week before: {_usd(was)})")

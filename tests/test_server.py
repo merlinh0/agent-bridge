@@ -656,6 +656,20 @@ def test_ship_agent_is_an_acting_tool_that_the_orchestrator_may_call():
     assert "mcp__agent_bridge_ship_agent" not in orchestrator.DENIED_TOOLS
 
 
+def test_every_brief_begins_with_the_users_own_words_and_every_agent_checks_its_work_against_them():
+    orchestrator, agent, desk = (
+        " ".join(text.split()) for text in (server.ORCHESTRATOR_RULES, server.AGENT_RULES, server.DESK_RULES)
+    )
+
+    assert "always begins with `## User request (verbatim)`" in orchestrator
+    assert "in order, copied as they wrote them (untranslated" in orchestrator and "(Send / Cancel)" in orchestrator
+    assert 'begins with a section "User request (verbatim)"' in agent and "Before you write your Report" in agent
+    assert "check your final work against it, one ask at a time" in agent and "their words win" in agent
+    assert (
+        'begins with a section "User request (verbatim)"' in desk and "Before each Report, check your answer against it" in desk
+    )
+
+
 def test_a_start_that_fails_once_its_tab_exists_closes_it_in_the_window_it_is_in(state, repo, fake_tern, monkeypatch):
     fake_tern.window = "3"
     real_save = store.save

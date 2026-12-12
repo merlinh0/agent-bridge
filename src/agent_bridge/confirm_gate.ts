@@ -8,7 +8,7 @@
 //   can carry data out.
 // - `web_search` runs at once. Its query leaves the machine, so the README says so.
 // - every other tool, `report_issue` (omp's Auto-QA upload) included, is refused.
-// A call that waits is `<id>.json` in AGENT_BRIDGE_CONFIRM_DIR, which the Telegram bot shows with Envoyer and Annuler
+// A call that waits is `<id>.json` in AGENT_BRIDGE_CONFIRM_DIR, which the Telegram bot shows with Send and Cancel
 // buttons; the bot's answer, `send` or `cancel`, is `<id>.answer` next to it, and once the call has run the gate leaves
 // `<id>.result` (`ok` or `error`) for the bot. Every failure blocks the call: nothing leaves unless the user said send.
 // The gate also writes `<agent>.ready` when the session starts, and removes it when the session ends: agent-bridge types

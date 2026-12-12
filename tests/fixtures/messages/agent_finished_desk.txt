@@ -1,0 +1,2 @@
+✅ Support answered 12 tickets today; two are still open.
+buttons: [Report] [Screen]

@@ -1,0 +1,4 @@
+🆘 Needs your OK: slack · send message
+channel: C123
+text: Bonjour à tous
+buttons: [Send] [Cancel]

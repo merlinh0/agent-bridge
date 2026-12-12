@@ -1,0 +1,19 @@
+💬 Write anything to talk to the orchestrator.
+Give it a goal, approve its plan, ask for changes. Each agent has its own topic: write there to talk to that agent.
+
+/status – every agent and where it is
+/report [agent] – its full report
+/diff [agent] – the files it changed
+/screen [agent] – what its tab shows
+/ship [agent] – open a draft pull request
+/to <agent> <message> – message one agent
+In an agent's topic you can leave out the agent name.
+
+Buttons do the rest:
+Report, Diff, Screen and Ship under a finished agent.
+Fix, Fix CI and Merge base on its pull request. Auto does them without a tap, where you allow it.
+Send and Cancel when a desk agent wants to send something.
+Approve and Reject on forge's proposals.
+Prompt shows what an agent was asked.
+
+Voice notes work too. A 👀 on your message means it arrived.

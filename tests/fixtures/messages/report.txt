@@ -1,0 +1,9 @@
+✅ **fix-cache**: Finished · 3 files +40 −2
+
+Done.
+
+## Report
+Fixed the stale cache key on logout.
+
+The key ignored the user id.
+buttons: [Diff] [Screen]

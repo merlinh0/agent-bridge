@@ -1,0 +1,1 @@
+🤖 Auto is on: conflicts, CI and comments go to the agent, 3 tries each
