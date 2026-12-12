@@ -133,7 +133,8 @@ def _run_text(record: dict) -> str:
         unavailable = f", {', '.join(record['unavailable'])} unavailable" if record.get("unavailable") else ""
         partial = f", {', '.join(record['partial'])} partly unavailable" if record.get("partial") else ""
         cost = f"${record.get('cost', 0):.4f}"
-        return f"sent (message {record['message_id']}, {record.get('lines', '?')} lines, {cost}{unavailable}{partial})"
+        plain = f", {launchd.clip(record['layout'])}" if str(record.get("layout", "")).startswith("plain") else ""
+        return f"sent (message {record['message_id']}, {record.get('lines', '?')} lines, {cost}{unavailable}{partial}{plain})"
     if status == "noted":
         return f"a note instead of a second brief (message {record['message_id']}): the first run's send was never confirmed"
     if status == "sending":

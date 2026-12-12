@@ -1,8 +1,8 @@
 """The daily brief: what waits on the user today, posted to Telegram by a scheduled job that needs neither the bot nor Tern.
 
-`agent-bridge brief run` reads the sources (sources in brief_sources.py), decides what earns a line, and posts one message to the
-paired chat's main thread. What the user chose lives in `brief.json` (the user's own file: the job never writes it); what the job
-remembers is in `brief-state.json` (both in the state directory).
+`agent-bridge brief run` reads the sources (sources in brief_sources.py), decides what earns a line, lays it out (brief_layout.py)
+and posts one message to the paired chat's main thread. What the user chose lives in `brief.json` (the user's own file: the job
+never writes it); what the job remembers is in `brief-state.json` (both in the state directory).
 
 Delivery contract:
 - Nothing runs on defaults: a missing or invalid `brief.json` (or an unreadable state file) is said in Telegram, once, and the run
@@ -13,7 +13,9 @@ Delivery contract:
   brief. Telegram refusing the message (a 4xx) is known not to have posted it: the record says "failed" and the next run tries again.
 - Pull requests are read again, live, just before sending: what has resolved since is dropped, and what cannot be read again is
   left out and named, never asserted.
-- Model use is limited to reading Slack and Linear, in a run that cannot write, under `max_cost` (USD for the whole brief).
+- Model use is limited to reading Slack and Linear, in a run that cannot write, and to one answer with no tool at all that
+  chooses and rewords what was read (brief_layout.py), all under `max_cost` (USD for the whole brief). An answer that cannot be
+  used is a plainer brief, never a missing one.
 """
 
 from __future__ import annotations
@@ -25,22 +27,20 @@ import os
 import re
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import accounts, agents, models, proc, remote, store, style, telegram
+from . import brief_layout as layout
 from . import brief_sources as sources
+from .brief_layout import Line
 from .brief_sources import SOURCES, Item, Read, SourceError, clean, parse_time
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-MIN_LINES = 6  # the header, the four "unavailable" lines a brief can end with, and the count line
+MIN_LINES = 6  # the header, the four "could not be read" lines a brief can end with, and the count line
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 SERVER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-ICONS = {"github": "🔀", "slack": "💬", "linear": "📋", "agents": "🤖"}
-NAMES = {"github": "GitHub", "slack": "Slack", "linear": "Linear", "agents": "Agents"}
 STATE_VERSION = 1
 RUN_STATUSES = ("sending", "sent", "noted", "failed", "refused")
 
@@ -191,7 +191,7 @@ class State:
 
     bookmarks: source → the UTC time of the newest item read when a brief last went out.
     ledger: source → id → {"status", "first", "date"} of what a brief reported.
-    runs: date → {"status": sending | sent | noted | failed | refused, ...}.
+    runs: date → {"status": sending | sent | noted | failed | refused, ...}; a sent one keeps the brief's full list ("items").
     """
 
     bookmarks: dict[str, str] = field(default_factory=dict)
@@ -243,26 +243,13 @@ def _state_problem(data: object) -> str | None:
         return "has run records that are not a status per date"
     if not all(isinstance(r.get("message_id"), int) for r in runs.values() if r["status"] in ("sent", "noted")):
         return "has a sent run without its message id"
+    for record in runs.values():
+        if "items" in record and (why := layout.entries_problem(record["items"])):
+            return f"has a run record with {why}"
     return None
 
 
-# --- deciding and rendering ------------------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Line:
-    item: Item
-    kind: str  # new | changed | still
-    was: str = ""  # changed: the status the last brief gave
-    day: int = 1  # still: the day it has been waiting, the first brief being day 1
-
-
-@dataclass(frozen=True)
-class Message:
-    text: str
-    entities: tuple[dict, ...]
-    shown: tuple[Line, ...]
-    hidden: int  # lines that earned a place and did not fit
+# --- deciding ---------------------------------------------------------------------------------------------------------
 
 
 def decide(reads: Mapping[str, Read], state: State, today: date) -> list[Line]:
@@ -290,86 +277,6 @@ def decide(reads: Mapping[str, Read], state: State, today: date) -> list[Line]:
         return SOURCES.index(line.item.source), rank, -line.item.at.timestamp()
 
     return sorted(lines, key=priority)
-
-
-def _text(line: Line) -> tuple[str, tuple[int, int, str] | None]:
-    """A line as it is posted, and the span of it that links to the item (start, length, url) when it has a link."""
-    item = line.item
-    ref = "" if item.source == "slack" else clean(item.id, 48)  # a Slack id is a channel and a timestamp: the title says more
-    lead = f"{ICONS[item.source]} "
-    text = lead + (f"{ref} " if ref else "") + item.title + f" — {item.status}"
-    if line.kind == "changed" and line.was and line.was != item.status:
-        text += f" (was: {clean(line.was, 40)})"
-    if item.detail:
-        text += f" · {clean(item.detail, 40)}"
-    if line.kind == "still":
-        text += f" · still waiting, day {line.day}"
-    return text, (len(lead), len(ref or item.title), item.url) if item.url else None
-
-
-def _assemble(parts: list[tuple[str, tuple[int, int, str] | None]]) -> tuple[str, tuple[dict, ...]]:
-    """The message made of its lines, with a text_link entity over each span that links (Telegram counts UTF-16 code units)."""
-    text, entities = "", []
-    for part, link in parts:
-        text += "\n" if text else ""
-        if link:
-            start, length, url = link
-            entities.append(
-                {
-                    "type": "text_link",
-                    "offset": style.utf16(text) + style.utf16(part[:start]),
-                    "length": style.utf16(part[start : start + length]),
-                    "url": url,
-                }
-            )
-        text += part
-    return text, tuple(entities)
-
-
-def _fair(lines: list[Line], fit: int) -> list[Line]:
-    """`fit` of `lines` (grouped by source, the most pressing first in each), taken one line of each source in turn so that a
-    source with a long list cannot take the places of the others; they stay in the order they came in."""
-    queues: dict[str, list[Line]] = {}
-    for line in lines:
-        queues.setdefault(line.item.source, []).append(line)
-    took = dict.fromkeys(queues, 0)
-    while fit > 0 and any(took[source] < len(queue) for source, queue in queues.items()):
-        for source, queue in queues.items():
-            if fit > 0 and took[source] < len(queue):
-                took[source] += 1
-                fit -= 1
-    return [line for source, queue in queues.items() for line in queue[: took[source]]]
-
-
-def render(lines: list[Line], reads: Mapping[str, Read], today: date, max_lines: int) -> Message:
-    """One message of at most `max_lines` lines and one Telegram message long: the header, as many lines as fit, a count line for
-    the rest, and one line for each source that could not be read, which always has its place."""
-    failed = [
-        f"{NAMES[s]} {'partly unavailable' if r.partial else 'unavailable'} this run: {clean(r.failure, 160)}"
-        for s, r in reads.items()
-        if r.failure
-    ]
-    waiting = sum(line.item.waiting for line in lines)
-    head = f"Brief {WEEKDAYS[today.weekday()]} {today.day} {MONTHS[today.month - 1]}"
-    if waiting:
-        head += f": {waiting} waiting on you"
-    elif not lines:  # never said of a source that could not be read
-        read = [NAMES[s] for s, r in reads.items() if not r.failure]
-        if len(read) == len(reads):
-            head += ": nothing waits on you and nothing changed."
-        elif read:
-            head += f": nothing new from {', '.join(read)}."
-    room = max_lines - 1 - len(failed)
-    fit = len(lines) if len(lines) <= room else max(room - 1, 0)
-    while True:
-        shown = _fair(lines, fit)
-        hidden = len(lines) - len(shown)
-        rest = sum(line.item.waiting for line in lines if line not in shown)
-        count = [(f"+{hidden} more" + (f" ({rest} waiting on you)" if rest else ""), None)] if hidden else []
-        text, entities = _assemble([(head, None), *(_text(line) for line in shown), *count, *((f, None) for f in failed)])
-        if len(text) <= telegram.MAX_TEXT or not shown:
-            return Message(text, entities, tuple(shown), hidden)
-        fit -= 1  # a message Telegram would refuse: one line less
 
 
 # --- the run ---------------------------------------------------------------------------------------------------------
@@ -422,22 +329,19 @@ def channel(ctx: Context) -> tuple[int, telegram.Transport]:
     return chat, ctx.api()
 
 
-def deliver(api: telegram.Transport, chat: int, text: str, entities: tuple[dict, ...] = ()) -> int:
-    """Send `text` to the chat's main thread (no message_thread_id): the id Telegram gives the message. Raises TelegramError when
-    Telegram answers with an error, and whatever the transport raises when it cannot be reached: the caller tells those apart."""
-    params: dict = {"chat_id": chat, "text": text, "link_preview_options": remote.NO_PREVIEW}
-    if entities:
-        params["entities"] = list(entities)
-    sent = api("sendMessage", params)
+def deliver(api: telegram.Transport, chat: int, message: style.Message) -> int:
+    """Send `message` to the chat's main thread (no message_thread_id): the id Telegram gives the message. Raises TelegramError
+    when Telegram answers with an error, and whatever the transport raises when it cannot be reached: the caller tells those apart."""
+    sent = api("sendMessage", {"chat_id": chat, **message.params()})
     message_id = sent.get("message_id") if isinstance(sent, dict) else None
     if isinstance(message_id, bool) or not isinstance(message_id, int):
         raise telegram.TelegramError("sendMessage", "answered without a message id")
     return message_id
 
 
-def post(ctx: Context, text: str) -> int:
+def post(ctx: Context, message: style.Message) -> int:
     chat, api = channel(ctx)
-    return deliver(api, chat, text)
+    return deliver(api, chat, message)
 
 
 def run(ctx: Context, dry_run: bool = False) -> None:
@@ -471,7 +375,7 @@ def _refuse(ctx: Context, now: datetime, reason: str, dry_run: bool) -> None:
         seen["status"] in ("sent", "noted", "sending") or (seen["status"] == "refused" and seen.get("reason") == reason)
     ):
         return  # today's brief was sent (or may have been), or this was said already
-    message_id = post(ctx, f"Brief {day} not sent: {clean(reason, 600)}")
+    message_id = post(ctx, style.Message.line("problem", "The brief did not run.").add("\n", clean(reason, 600)))
     if state is not None:
         state.runs[day] = {"status": "refused", "reason": reason, "message_id": message_id}
         state.save(state_path())
@@ -489,17 +393,24 @@ def _run(ctx: Context, prefs: Prefs, state: State, now: datetime, dry_run: bool)
         return
     reads, spent = _read_sources(ctx, prefs, state, today, now)
     lines = decide(reads, state, today)
-    message = render(lines, reads, today, prefs.max_lines)
+    reading = spent
+    plan, spent, why = _plan(ctx, prefs, reads, lines, today, spent)
+    since = parse_time(state.bookmarks.get("agents"))
+    when = layout.since_words(since.astimezone(prefs.zone).date() if since else None, today)
     checked: set[str] = set()
-    while todo := [line.item for line in message.shown if line.item.source == "github" and line.item.id not in checked]:
+    while True:
+        laid = layout.compose(lines, reads, today, prefs.max_lines, plan, when)
+        todo = [line.item for line in laid.shown if line.item.source == "github" and line.item.id not in checked]
+        if not todo:
+            break
         _recheck(ctx, prefs, reads["github"], todo)  # what a line asserts about a pull request was true a moment ago, not hours
         checked |= {item.id for item in todo}
         lines = decide(reads, state, today)
-        message = render(lines, reads, today, prefs.max_lines)
+    how = "by the model" if plan else f"plain, because {why}"
     if dry_run:
-        _preview(ctx, prefs, reads, message, spent, record)
+        _preview(ctx, prefs, reads, laid, spent, (how, spent - reading), record)
         return
-    _send(ctx, state, day, now, message, lines, reads, spent)
+    _send(ctx, state, day, now, laid, lines, reads, spent, how)
 
 
 def _read_sources(ctx: Context, prefs: Prefs, state: State, today: date, now: datetime) -> tuple[dict[str, Read], float]:
@@ -538,6 +449,35 @@ def _read_sources(ctx: Context, prefs: Prefs, state: State, today: date, now: da
     return reads, spent
 
 
+def _plan(
+    ctx: Context, prefs: Prefs, reads: Mapping[str, Read], lines: list[Line], today: date, spent: float
+) -> tuple[layout.Plan | None, float, str]:
+    """The model's layout of `lines`: (its plan, what has been spent, ""), or (None, what has been spent, why there is none).
+
+    One omp run with no tool at all, under what the reads left of `max_cost`. It never raises and never holds the brief back:
+    no omp, a model that cannot be used, a spent budget, a failed run, an answer `parse_plan` does not accept, each is a plainer
+    brief (the same sections ranked by the rules `decide` has always used, without the standfirst) and its reason in the log.
+    """
+    if not any(line.item.source in layout.REFS for line in lines):
+        return None, spent, "there is nothing to choose among"
+    moved = layout.moved_room(prefs.max_lines, sum(1 for read in reads.values() if read.failure))
+    try:
+        model, thinking = ctx.catalog.resolve("omp", prefs.model, None)
+    except (ValueError, RuntimeError) as e:
+        return None, spent, f"the model {prefs.model!r} cannot be used: {clean(e, 160)}"
+    prompt, refs = layout.ask(lines, today, prefs.zone.key, moved)
+    try:
+        answer, cost = sources.ask_omp(
+            ctx.spawn, ctx.omp, ctx.env, prompt=prompt, model=model, thinking=thinking, budget=prefs.max_cost - spent
+        )
+    except SourceError as e:
+        return None, spent + e.cost, str(e)
+    try:
+        return layout.parse_plan(answer, refs, layout.standfirst_room(today), moved), spent + cost, ""
+    except layout.PlanError as e:
+        return None, spent + cost, f"its answer was not used: {e}"
+
+
 def _recheck(ctx: Context, prefs: Prefs, read: Read, items: list[Item]) -> None:
     """Read the pull requests of `items` again and bring `read` up to date: what is not open any more goes, what is open is
     replaced by how it is now, and what could not be read again goes too and is named in `failure` (a pull request nobody can
@@ -553,8 +493,16 @@ def _recheck(ctx: Context, prefs: Prefs, read: Read, items: list[Item]) -> None:
         read.failure = "; ".join(filter(None, [read.failure, f"{names} left out: could not be read again ({why})"]))
 
 
-def _preview(ctx: Context, prefs: Prefs, reads: Mapping[str, Read], message: Message, spent: float, record: dict) -> None:
-    ctx.out(message.text)
+def _preview(
+    ctx: Context,
+    prefs: Prefs,
+    reads: Mapping[str, Read],
+    laid: layout.Layout,
+    spent: float,
+    layout_run: tuple[str, float],
+    record: dict,
+) -> None:
+    ctx.out(laid.message.text)
     ctx.out("---")
     ctx.out("dry run: nothing was sent, and no state was written or changed")
     if record.get("status") in ("sent", "noted"):
@@ -563,13 +511,25 @@ def _preview(ctx: Context, prefs: Prefs, reads: Mapping[str, Read], message: Mes
     ctx.out(
         "read: " + ", ".join(f"{s} {len(r.items)} item(s)" + (marks[r.partial] if r.failure else "") for s, r in reads.items())
     )
-    ctx.out(f"lines: {message.text.count(chr(10)) + 1} of {prefs.max_lines}; model cost: ${spent:.4f} of ${prefs.max_cost:.2f}")
+    how, asked = layout_run
+    ctx.out(f"layout: {how}" + (f" (the run cost ${asked:.4f})" if asked else ""))
+    raw = laid.message.text.encode("utf-16-le")  # entities count UTF-16 code units
+    links = [
+        f"  {raw[2 * e['offset'] : 2 * (e['offset'] + e['length'])].decode('utf-16-le')} → {e['url']}"
+        for e in laid.message.entities
+        if e["type"] == "text_link"
+    ]
+    if links:
+        ctx.out("\n".join(["links (the phone shows the words only):", *links]))
+    ctx.out(
+        f"lines: {laid.message.text.count(chr(10)) + 1} of {prefs.max_lines}; model cost: ${spent:.4f} of ${prefs.max_cost:.2f}"
+    )
 
 
 def _note_maybe_sent(ctx: Context, state: State, day: str, now: datetime) -> None:
     """The record says "sending" and never "sent": the run that wrote it ended before Telegram's answer was kept. The brief
     may be in the chat or not, and Telegram cannot be asked: a short note, not a second brief."""
-    note = f"Brief {day}: an earlier run may already have posted today's brief (Telegram never confirmed it), so it is not posted again."
+    note = style.Message.line("problem", "Today's brief may be above: Telegram never confirmed it, so it is not sent twice.")
     message_id = post(ctx, note)
     state.runs[day] = {"status": "noted", "message_id": message_id, "noted": now.isoformat(timespec="seconds")}
     state.save(state_path())
@@ -581,16 +541,17 @@ def _send(
     state: State,
     day: str,
     now: datetime,
-    message: Message,
+    laid: layout.Layout,
     lines: list[Line],
     reads: Mapping[str, Read],
     spent: float,
+    how: str,
 ) -> None:
     chat, api = channel(ctx)  # a bot that is not paired, a token that is missing: nothing is recorded, nothing was sent
     state.runs[day] = {"status": "sending", "started": now.isoformat(timespec="seconds")}
     state.save(state_path())  # before the call: a run that dies in it leaves "sending", which the next run does not repeat
     try:
-        message_id = deliver(api, chat, message.text, message.entities)
+        message_id = deliver(api, chat, laid.message)
     except telegram.TelegramError as e:
         refused = e.status is not None and 400 <= e.status < 500  # Telegram answered, and said no
         if refused or not e.reached:  # ... or the request never left this Mac (no network): either way nothing was posted
@@ -604,8 +565,8 @@ def _send(
         ) from None
     except Exception as e:
         raise BriefError(f"the brief may or may not be in the chat ({type(e).__name__}: {e}): the next run posts a note") from e
-    left_out = {line.item.source for line in lines if line not in message.shown}
-    shown = {(line.item.source, line.item.id) for line in message.shown}
+    left_out = {line.item.source for line in lines if line not in laid.shown}
+    shown = {(line.item.source, line.item.id) for line in laid.shown}
     for source, read in reads.items():
         known = state.ledger.setdefault(source, {})
         for item in read.items:
@@ -619,11 +580,38 @@ def _send(
             newest = max(item.at for item in read.items)
             kept = parse_time(state.bookmarks.get(source))
             state.bookmarks[source] = max(newest, kept or newest).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lines_sent = laid.message.text.count("\n") + 1
     state.runs[day] = {
         "status": "sent", "message_id": message_id, "started": state.runs[day]["started"],
-        "sent": ctx.now().isoformat(timespec="seconds"), "lines": message.text.count("\n") + 1, "cost": round(spent, 4),
+        "sent": ctx.now().isoformat(timespec="seconds"), "lines": lines_sent, "cost": round(spent, 4),
         "unavailable": [s for s, r in reads.items() if r.failure and not r.partial],
         "partial": [s for s, r in reads.items() if r.partial],
+        "layout": how, "items": list(laid.entries),
     }  # fmt: skip
+    for other, record in state.runs.items():
+        if other != day:
+            record.pop("items", None)  # only the latest brief keeps its full list: what /brief shows is today's
     state.save(state_path())
-    ctx.out(f"Brief {day}: sent (message {message_id}), {message.text.count(chr(10)) + 1} lines, ${spent:.4f}.")
+    ctx.out(f"Brief {day}: sent (message {message_id}), {lines_sent} lines, ${spent:.4f}; layout {how}.")
+
+
+# --- `/brief`: the full list ------------------------------------------------------------------------------------------
+
+
+def today_pages(now: datetime | None = None) -> list[style.Message]:
+    """`/brief`: today's brief in full, from the run record it left: every item that earned a place, ranked, in messages Telegram
+    takes. A day with no brief, or a brief that kept no list (one from before the list existed), says so. BriefError when the
+    state cannot be read: the bot says why."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        zone: tzinfo | None = load_prefs().zone
+    except BriefError:
+        zone = now.astimezone().tzinfo  # preferences that cannot be read do not say which zone today is in (see _refuse)
+    today = now.astimezone(zone).date()
+    record = State.load(state_path()).runs.get(today.isoformat())
+    if not record or record["status"] != "sent":
+        return [style.Message.line("brief", "No brief has been sent today.")]
+    if "items" not in record:
+        return [style.Message.line("brief", "Today's brief did not keep its list.")]
+    sent = parse_time(record.get("sent"))
+    return layout.pages(record["items"], today, sent.astimezone(zone).strftime("%H:%M") if sent else None)

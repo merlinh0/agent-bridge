@@ -1,0 +1,10 @@
+☀️ Friday Dec 11 · a review and a red check to deal with.
+
+👉 First: review [Proration for annual plan upgrades](https://github.com/acme/web/pull/21) by Claire, CI green.
+
+**Next**
+• [Refresh token race on logout](https://github.com/acme/app/pull/14), CI red: unit
+• [Login redirect loop](https://linear.app/acme/issue/NAB-12/fix-login), blocked
+
+⚠ Slack could not be read: omp failed: error: it went wrong (exit 1)
+⚠ Linear was only partly read: 1 of 2 linear tool calls failed (list_issues: ratelimited)

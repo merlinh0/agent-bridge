@@ -6,7 +6,7 @@ No test of the brief reaches GitHub, Slack, Linear, Telegram, launchd or the clo
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +23,7 @@ def pr(
     number: int,
     repo: str = "acme/app",
     author: str = "merlinh0",
+    name: str | None = None,
     asked: Sequence[str] = (),
     teams: Sequence[str] = (),
     draft: bool = False,
@@ -51,7 +52,7 @@ def pr(
         "updatedAt": updated,
         "reviewDecision": decision,
         "repository": {"nameWithOwner": repo},
-        "author": {"login": author},
+        "author": {"login": author, "name": name},
         "reviewRequests": {"nodes": reviewers},
         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": ci, "contexts": {"nodes": contexts}} if ci else None}}]},
     }
@@ -93,6 +94,10 @@ class World:
         self.nodes_failure: str | None = None
         self.omp_answers: dict[str, tuple[int, str, float, bool]] = {}  # MCP server → (exit code, stdout, USD, a call worked)
         self.omp_errors: dict[str, list[tuple[str, str]]] = {}  # MCP server → (tool, what it said) of each call that errored
+        # What the layout's omp run (no tool at all) answers: (exit code, stdout, USD), or a function of its prompt. It fails by
+        # default: a test that is not about the model gets the plain layout.
+        self.synthesis: tuple[int, str, float] | Callable[[str], tuple[int, str, float]] = (1, "", 0.0)
+        self.synthesis_calls: list[dict] = []  # {"argv", "env", "cwd", "prompt"} of each one
 
     def token(self, gh: str, account: str) -> str:
         if account in self.gh_failures and self.gh_failures[account].startswith("no login"):
@@ -135,12 +140,19 @@ class World:
         return proc.Done(0, json.dumps({"data": {"nodes": answers}}), "")
 
     def _omp(self, argv: Sequence[str], env: Mapping[str, str], cwd: Path | str | None) -> proc.Done:
+        sessions = Path(argv[argv.index("--session-dir") + 1])
+        if "--only-mcp" not in argv:  # the layout's run: no tool at all
+            self.synthesis_calls.append({"argv": list(argv), "env": dict(env), "cwd": cwd, "prompt": argv[-1]})
+            code, out, cost = self.synthesis(argv[-1]) if callable(self.synthesis) else self.synthesis
+            entry = {"type": "message", "id": "a1", "timestamp": NOW.isoformat()}
+            entry["message"] = {"role": "assistant", "usage": {"cost": {"total": cost}}}
+            (sessions / "session.jsonl").write_text(json.dumps(entry) + "\n", encoding="utf-8")
+            return proc.Done(code, out, "" if code == 0 else "error: it went wrong")
         server = argv[argv.index("--only-mcp") + 1]
         overlay = Path(argv[argv.index("--config") + 1]).read_text(encoding="utf-8")  # the run's temporary directory goes away
         cwd_existed = cwd is not None and Path(cwd).is_dir()
         self.omp_calls.append({"argv": list(argv), "env": dict(env), "cwd": cwd, "cwd_existed": cwd_existed, "overlay": overlay})
         code, out, cost, worked = self.omp_answers.get(server, (0, "[]", 0.0, True))
-        sessions = Path(argv[argv.index("--session-dir") + 1])
         entries = [
             {
                 "type": "message",
@@ -165,6 +177,36 @@ class World:
 
     def omp_servers(self) -> list[str]:
         return [call["argv"][call["argv"].index("--only-mcp") + 1] for call in self.omp_calls]
+
+
+def prompt_items(prompt: str) -> list[dict]:
+    """The items of a layout prompt, as the model sees them (`id`, `source`, `title`, `status`, `waiting`, `kind`, …)."""
+    body = prompt.split("Items:\n[\n", 1)[1].split("\n]\n", 1)[0]
+    return [json.loads(line.rstrip(",")) for line in body.splitlines()]
+
+
+def layout_answer(
+    standfirst: str = "a quiet day.",
+    first: str | None = None,
+    top3: Sequence[str] = (),
+    moved: Sequence[str] = (),
+    short: Mapping[str, str] | None = None,
+    cost: float = 0.01,
+) -> Callable[[str], tuple[int, str, float]]:
+    """What the model answers, written with the titles of the items instead of the ids its prompt gives them."""
+
+    def answer(prompt: str) -> tuple[int, str, float]:
+        ids = {i["title"]: i["id"] for i in prompt_items(prompt)}
+        body = {
+            "standfirst": standfirst,
+            "first": ids[first] if first else None,
+            "top3": [ids[t] for t in top3],
+            "moved": [ids[t] for t in moved],
+            "short": {ids[t]: words for t, words in (short or {}).items()},
+        }
+        return 0, json.dumps(body), cost
+
+    return answer
 
 
 def write_prefs(sources_: Mapping[str, object] | None = None, **changes: object) -> dict:

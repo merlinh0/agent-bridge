@@ -1,0 +1,2 @@
+⚠ The brief did not run.
+~/.agent-bridge/brief.json is missing: run `agent-bridge brief install` to write the template, then edit it

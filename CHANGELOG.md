@@ -135,6 +135,21 @@
   instead of a second brief, except after a send that never left the Mac (no network), which is recorded `failed` so that the next
   run sends the brief (`TelegramError.reached` is False only for a failure while connecting). `max_cost` (USD, required) caps the omp reads of a whole brief. `--dry-run` prints the brief and
   writes nothing. `install` refuses when the Mac is not set to the zone of `brief.json`.
+- The daily brief reads on a phone in the shape the user chose, in plain English: `☀️ Friday Dec 12 · the day in a line`, then
+  `👉 First:` one item, `Top 3`, `Moved without you` (what changed while you were away and does not wait on you), one line for the
+  agents (`🤖 1 agent needs you · $0.83 yesterday`) and `+8 more · /brief`. A title is the link (no address, no `owner/`), with the
+  author's first name when GitHub has one and one status phrase; a source that could not be read ends the brief with its `⚠` line
+  (`could not be read`, or `was only partly read`). `max_lines` counts the blank lines too. One omp run with no tool at all
+  (`--no-tools --tools ""`), under the same `model` and `max_cost` as the reads, chooses the first item, the top three and what
+  moved, and writes the standfirst and shorter titles (70 characters at most), as strict JSON checked against the items: every id
+  one of them and used once, first and top three wait on you, what moved does not, one line of words with no emoji, hidden
+  character or address. A link is always the item's, and the model never sees one. Any other answer, or none (no model, no budget,
+  a failed run), is the same sections ranked by the rules that were already there, without the standfirst: the brief is never held
+  back, and the reason is in `brief.log`, the run record and `brief status`. A pull request that the live read drops or changes is
+  replaced from the model's other choices, then from the rules. `/brief` in the bot shows today's full list, from the run record
+  (which keeps it for the latest brief only), in messages under Telegram's length; `--dry-run` also prints where each link goes.
+  The bookmark, ledger, idempotent send, named failures, live re-read and read-only gate are as they were. `Item.detail` is gone:
+  an agent's cost is `Item.cost`, and what a line says is `phrase`, `who` and `review` (never part of the ledger's `status`).
 - `confirm_gate.ts` has a read-only mode (`AGENT_BRIDGE_GATE_MODE=read-only`) for runs nobody can answer: an MCP tool that reads
   runs, every other call is refused at once, and no request file is ever written.
 - Tern from outside a pane (Claude Desktop, a launchd job): the `tern` CLI then takes the first window, which is not open once

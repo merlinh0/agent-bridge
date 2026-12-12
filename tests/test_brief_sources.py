@@ -78,6 +78,43 @@ def test_red_ci_lists_each_failing_check_once_three_at_most_and_the_rollup_alone
     assert statuses == {"acme/app#1": "yours, CI red: a, b, c +2", "acme/app#2": "yours, CI red"}
 
 
+def test_a_pull_request_is_said_with_one_status_phrase_and_the_first_name_of_whoever_wrote_it():
+    world = World()
+    mine(
+        world,
+        pr(1, ci="FAILURE", failed=["lint", "e2e"], decision="APPROVED"),  # red outweighs what a reviewer decided
+        pr(2, decision="CHANGES_REQUESTED"),
+        pr(3, decision="APPROVED"),
+        pr(4, draft=True),
+        pr(5, ci="PENDING"),
+        pr(6, ci=None),  # no checks at all: nothing is said about CI
+        pr(7),
+    )
+    asked(
+        world,
+        pr(8, author="claire", name="Claire Martin", asked=["merlin-naboo"]),
+        pr(9, author="renovate[bot]", asked=["merlin-naboo"], ci="FAILURE", failed=["lint"]),  # a bot has no name
+        pr(10, author="zoe", name="  Zoé  de Nantes", asked=["merlin-naboo"]),
+        pr(11, author="rocket", name="🚀 team", asked=["merlin-naboo"]),  # no first name in that
+    )
+
+    said = {i.id: (i.phrase, i.who, i.review) for i in read(world).items}
+
+    assert said == {
+        "acme/app#1": ("CI red: lint, e2e", "", False),
+        "acme/app#2": ("changes requested", "", False),
+        "acme/app#3": ("approved", "", False),
+        "acme/app#4": ("draft", "", False),
+        "acme/app#5": ("CI running", "", False),
+        "acme/app#6": ("", "", False),
+        "acme/app#7": ("CI green", "", False),
+        "acme/app#8": ("review asked, CI green", "Claire", True),
+        "acme/app#9": ("review asked, CI red: lint", "", True),
+        "acme/app#10": ("review asked, CI green", "Zoé", True),
+        "acme/app#11": ("review asked, CI green", "", True),
+    }  # the status the ledger knows is not any of these words: see the tests above
+
+
 def test_the_same_pull_request_seen_by_two_of_the_accounts_is_one_item_with_both_roles():
     world = World()
     node = pr(1, author="merlin-naboo", asked=["sashabriffaux-png"])
@@ -217,6 +254,54 @@ def test_the_model_flags_are_left_out_when_the_preferences_name_no_model(state):
     read_omp(world, model=None, thinking=None)
 
     assert "--model" not in world.omp_calls[0]["argv"] and "--thinking" not in world.omp_calls[0]["argv"]
+
+
+def ask(world: World, **changes):
+    args = {"prompt": "P", "model": "acme/small-1", "thinking": "low", "budget": 0.4, **changes}
+    return sources.ask_omp(world, OMP, {"KEEP": "1", "AGENT_BRIDGE_AGENT": "desk", "AGENT_BRIDGE_CONFIRM_DIR": "/x"}, **args)
+
+
+def test_the_layout_run_has_no_tool_of_any_kind_and_says_what_it_answered_and_what_it_spent(state):
+    world = World()
+    world.synthesis = (0, '{"ok": true}', 0.03)
+
+    answer, cost = ask(world)
+
+    (call,) = world.synthesis_calls
+    argv = call["argv"]
+    assert (answer, cost) == ('{"ok": true}', 0.03) and world.omp_calls == []  # it is not one of the reads
+    assert argv[:2] == [OMP, "-p"] and argv[-1] == "P"
+    assert "--no-tools" in argv and argv[argv.index("--tools") + 1] == ""  # no built-in, MCP or extension tool, no memory
+    assert not {"--only-mcp", "--trusted-extension", "-e", "--extension", "--hook", "--auto-approve"} & set(argv)
+    assert argv[argv.index("--max-cost") + 1] == "0.4000" and argv[argv.index("--model") + 1] == "acme/small-1"
+    assert argv[argv.index("--thinking") + 1] == "low" and "--no-title" in argv and "--no-context-files" in argv
+    assert call["env"]["PI_AUTO_QA"] == "0" and call["env"]["KEEP"] == "1"
+    assert "AGENT_BRIDGE_AGENT" not in call["env"] and "AGENT_BRIDGE_CONFIRM_DIR" not in call["env"]
+    assert call["cwd"] and not Path(call["cwd"]).exists()  # its own directory, and what the items said is not kept
+
+
+@pytest.mark.parametrize(
+    ("code", "why"), [(3, r"^stopped at its spending cap \(\$0.40\)$"), (1, r"^omp failed: error: it went wrong \(exit 1\)$")]
+)
+def test_a_layout_run_that_failed_is_a_failure_with_its_reason_and_its_cost(state, code, why):
+    world = World()
+    world.synthesis = (code, "", 0.04)
+
+    with pytest.raises(sources.SourceError, match=why) as caught:
+        ask(world)
+
+    assert caught.value.cost == 0.04  # what it spent is counted whether or not it worked
+
+
+def test_a_layout_run_without_omp_or_without_budget_is_never_started(state):
+    world = World()
+
+    with pytest.raises(sources.SourceError, match="omp not found"):
+        sources.ask_omp(world, None, {}, prompt="P", model=None, thinking=None, budget=0.5)
+    with pytest.raises(sources.SourceError, match="budget of this run is spent"):
+        ask(world, budget=0.0)
+
+    assert world.synthesis_calls == []
 
 
 @pytest.mark.parametrize(
@@ -401,6 +486,24 @@ def test_an_answer_in_a_code_fence_is_read_and_the_text_in_it_is_cleaned():
     assert sources.parse_answer("[]", "linear") == []
 
 
+def test_a_slack_status_and_a_linear_state_are_said_in_plain_words():
+    def said(source: str, ident: str, status: str) -> str:
+        (only,) = sources.parse_answer(json.dumps([item(source, ident, status=status)]), source)
+        return only.phrase
+
+    assert [said("slack", SLACK_ID, s) for s in ("mention", "dm", "Thread reply")] == [
+        "mentioned you",
+        "wrote to you",
+        "Thread reply",
+    ]
+    assert [said("linear", "NAB-12", s) for s in ("In Progress", "Blocked", "QA", "Ready for QA")] == [
+        "in progress",
+        "blocked",
+        "QA",  # an acronym keeps its capitals
+        "ready for QA",
+    ]
+
+
 def test_the_calls_of_a_server_are_counted_by_how_they_ended(tmp_path):
     (tmp_path / "sub").mkdir()
 
@@ -497,12 +600,10 @@ def test_an_agent_that_finished_waits_for_the_user_and_says_what_it_did_and_what
 
     first, later = agent_items()["fix-cache"], agent_items(since)["fix-cache"]
 
-    assert (first.status, first.waiting, first.fresh, first.detail) == ("waits for you", True, True, "$0.65 in all")
-    assert (later.title, later.detail, later.fresh) == (
-        "Fixed the cache key; 3 files changed.",
-        "$0.25 since the last brief",
-        True,
-    )
+    assert (first.status, first.waiting, first.fresh, first.phrase) == ("waits for you", True, True, "needs you")
+    assert first.cost == pytest.approx(0.65)  # all of it
+    assert (later.title, later.fresh) == ("Fixed the cache key; 3 files changed.", True)
+    assert later.cost == pytest.approx(0.25)  # since the last brief
     assert agent_items(NOW - timedelta(hours=1))["fix-cache"].fresh is False  # nothing happened since the last brief
 
 
@@ -572,10 +673,13 @@ def test_a_shipped_agent_says_its_pull_request_and_one_that_is_merged_waits_for_
 
     assert items["red"].status == "waits for you, PR #7 draft, CI red: lint, conflicts" and items["red"].waiting is True
     assert items["red"].url == "https://github.com/a/b/pull/7"
+    assert items["red"].phrase == "needs you, draft PR, CI red: lint, conflicts"
     assert items["merged"].status == "waits for you, PR #8 merged" and items["merged"].waiting is False
+    assert items["merged"].phrase == "needs you, merged PR"
     assert (
         items["blind"].status == "waits for you, PR not read (gh failed (1): HTTP 502)" and items["blind"].waiting is True
     )  # no claim made
+    assert items["blind"].phrase == "needs you, its pull request could not be read"
 
 
 def test_an_agent_whose_record_cannot_be_read_is_named_and_the_others_are_still_reported(state, fake_tern):

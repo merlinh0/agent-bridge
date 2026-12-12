@@ -29,6 +29,7 @@ PAGE = 50  # pull requests per GraphQL page: the largest search seen held 31
 MAX_PAGES = 6  # pages read per search before giving up (300 pull requests): a search that long is reported, never cut short
 OMP_SECONDS = 300  # omp's --max-time for one source: the longest read took 49 s (Slack, fast tier)
 OMP_GRACE_SECONDS = 30  # how much longer than --max-time the process may live before it is killed: unmeasured
+SYNTHESIS_SECONDS = 120  # omp's --max-time for the brief's one answer (no tool): 6.4 s over 73 items on 2026-12-12, fast tier
 MAX_ITEMS = 100  # items one Slack or Linear read may return: the most seen was 33. More is a runaway, not a brief
 TITLE_MAX = 100  # characters of a title on a line of the brief: unmeasured, a phone line
 REASON_MAX = 90  # characters of what a failed call said, in the line that names it: unmeasured, a phone line
@@ -47,10 +48,14 @@ class Item:
     waiting: bool  # it waits on the user today
     at: datetime  # UTC: when the source last saw something happen to it
     url: str | None = None
-    detail: str = ""  # more for the line (an agent's cost)
     fresh: bool = False  # something happened since the source's bookmark: a change even when the status is the same
     node: str = ""  # GitHub's id of a pull request, to read it again just before sending
     via: str = ""  # the GitHub account that saw it
+    # What the brief writes, in plain words (the ledger knows `status`, never these):
+    cost: float = 0.0  # an agent's cost in USD since the last brief
+    who: str = ""  # the first name of whoever wrote the pull request the user is asked to review, when GitHub has one
+    phrase: str = ""  # the one status phrase after the title: "CI red: lint", "mentioned you", "needs you"
+    review: bool = False  # a review is asked of the user: the First line says "review"
 
 
 @dataclass
@@ -101,7 +106,7 @@ _PR = """
 fragment pr on PullRequest {
   id number title url isDraft state updatedAt reviewDecision
   repository { nameWithOwner }
-  author { login }
+  author { login ... on User { name } }
   reviewRequests(first: 30) { nodes { requestedReviewer { ... on User { login } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
     __typename
@@ -142,6 +147,12 @@ def _ci(rollup: dict | None) -> tuple[str | None, list[str]]:
     return {"PENDING": "pending", "EXPECTED": "pending", "SUCCESS": "green"}.get(rollup["state"]), []
 
 
+def _first_name(name: object) -> str:
+    """The first word of a GitHub profile name, or "" when there is none worth showing: a bot, a profile left blank."""
+    words = clean(name, 40).split() if isinstance(name, str) else []
+    return words[0] if words and any(ch.isalpha() for ch in words[0]) else ""
+
+
 def _pull_item(node: dict, logins: frozenset[str], via: str) -> Item | None:
     """The brief's view of one pull request, from what GitHub says of it now; None when it is not open (any more) or is not
     the user's: they neither wrote it nor are asked to review it.
@@ -159,18 +170,27 @@ def _pull_item(node: dict, logins: frozenset[str], via: str) -> Item | None:
     head = (node["commits"]["nodes"] or [{}])[0].get("commit") or {}
     ci, failed = _ci(head.get("statusCheckRollup"))
     parts = [word for word, on in (("yours", mine), ("review requested", wants), ("draft", node["isDraft"])) if on]
+    ci_said = ""
     if ci == "red":
         names = ", ".join(failed[:3]) + (f" +{len(failed) - 3}" if len(failed) > 3 else "")
-        parts.append(f"CI red: {names}" if failed else "CI red")
+        ci_said = f"CI red: {names}" if failed else "CI red"
     elif ci:
-        parts.append(f"CI {ci}")
-    if decision := {"CHANGES_REQUESTED": "changes requested", "APPROVED": "approved"}.get(node.get("reviewDecision") or ""):
+        ci_said = f"CI {ci}"
+    if ci_said:
+        parts.append(ci_said)
+    decision = {"CHANGES_REQUESTED": "changes requested", "APPROVED": "approved"}.get(node.get("reviewDecision") or "", "")
+    if decision:
         parts.append(decision)
     if (at := parse_time(node["updatedAt"])) is None:
         raise ValueError(f"pull request {node['url']} has no usable time")
+    # What the brief writes after the title is one of these, by weight: red CI, what a reviewer decided, a draft, CI running, green.
+    state = ci_said if ci == "red" else decision or ("draft" if node["isDraft"] else "CI running" if ci == "pending" else ci_said)
     return Item(
         "github", f"{node['repository']['nameWithOwner']}#{node['number']}", clean(node["title"], TITLE_MAX),
         clean(", ".join(parts), STATUS_MAX * 2), wants or (mine and ci == "red"), at, _https(node["url"]), node=node["id"], via=via,
+        who="" if mine else _first_name((node.get("author") or {}).get("name")),
+        phrase=", ".join(filter(None, ["review asked" if wants else "", state])),
+        review=wants,
     )  # fmt: skip
 
 
@@ -333,6 +353,14 @@ def parse_answer(text: str, source: str) -> list[Item]:
     return list(items.values())
 
 
+def _answer_phrase(source: str, status: str) -> str:
+    """What a Slack status or a Linear state says, in the words of a line: `dm` is "wrote to you", `In Progress` is "in progress"
+    (an acronym such as QA keeps its capitals)."""
+    if source == "slack":
+        return {"mention": "mentioned you", "dm": "wrote to you"}.get(status.lower(), status)
+    return " ".join(w.lower() if w[:1].isupper() and w[1:].islower() else w for w in status.split())
+
+
 def _answer_item(entry: object, source: str) -> Item:
     if not isinstance(entry, dict) or set(entry) != ITEM_KEYS:
         raise ValueError("it is not an object with exactly source, id, title, url, status, waiting_on_user and at")
@@ -360,7 +388,8 @@ def _answer_item(entry: object, source: str) -> Item:
         raise ValueError(f"its url is not an https link on {HOSTS[source]}")
     if (at := parse_time(entry["at"])) is None:
         raise ValueError("its time is not ISO 8601 with an offset")
-    return Item(source, ident, clean(title, TITLE_MAX), clean(status, STATUS_MAX), waiting, at, url)
+    said = clean(status, STATUS_MAX)
+    return Item(source, ident, clean(title, TITLE_MAX), said, waiting, at, url, phrase=_answer_phrase(source, said))
 
 
 @dataclass
@@ -479,23 +508,71 @@ def read_omp(
     return Read(items, None, cost)
 
 
+def ask_omp(
+    run: proc.Spawn, omp: str | None, env: Mapping[str, str], *, prompt: str, model: str | None, thinking: str | None, budget: float
+) -> tuple[str, float]:  # fmt: skip
+    """One omp run in print mode that has no tool of any kind (`--no-tools --tools ""`: no built-in, MCP or extension tool, no
+    memory, nothing to gate), so it can neither read nor write anything: its answer to `prompt`, and what it spent. SourceError
+    when it fails (with what it spent). The brief asks it once, to lay out items that are already read (brief_layout.py)."""
+    if not omp:
+        raise SourceError("omp not found: install it, or set AGENT_BRIDGE_OMP")
+    if budget <= 0:
+        raise SourceError("the budget of this run is spent")
+    with tempfile.TemporaryDirectory(prefix="agent-bridge-brief-") as tmp:
+        root = Path(tmp)
+        sessions = root / "sessions"
+        sessions.mkdir()
+        overlay = root / "omp.yml"
+        overlay.write_text("dev:\n  autoqa: false\n", encoding="utf-8")  # omp's Auto-QA tool uploads what the agent writes
+        argv = [
+            omp, "-p", *(["--model", model] if model else []), *(["--thinking", thinking] if thinking else []),
+            "--max-cost", f"{budget:.4f}", "--max-time", str(SYNTHESIS_SECONDS), "--session-dir", str(sessions),
+            "--no-tools", "--tools", "", "--config", str(overlay), "--no-skills", "--no-rules", "--no-context-files", "--no-title",
+            prompt,
+        ]  # fmt: skip
+        private = {k: v for k, v in env.items() if k not in ("AGENT_BRIDGE_AGENT", "AGENT_BRIDGE_CONFIRM_DIR")}
+        done = run(argv, env={**private, "PI_AUTO_QA": "0"}, timeout=SYNTHESIS_SECONDS + OMP_GRACE_SECONDS, cwd=root)
+        try:
+            cost = usage.read(sessions.rglob("*.jsonl")).cost_usd
+        except OSError as e:  # what it spent is the budget's other half: a partial count would pass for a whole one
+            raise SourceError(f"omp's session cannot be read to count its cost ({e.strerror or e})") from e
+        if done.code == MAX_COST_EXIT:
+            raise SourceError(f"stopped at its spending cap (${budget:.2f})", cost)
+        if done.code != 0:
+            raise SourceError(f"omp failed: {_why(done)}", cost)
+    return done.out, cost
+
+
 # --- the user's agents -----------------------------------------------------------------------------------------------
 
 
-def _pull_request_text(pr: dict) -> str:
+AGENT_SAYS = {
+    "waits for you": "needs you",
+    "stopped mid-turn": "stopped before it finished",
+    "turn not finished (Tern is not running: not checked)": "not checked: Tern is not running",
+}  # an agent's status in the words of a line; the others (starting, working) already read well
+
+
+def _pull_request_words(pr: dict) -> tuple[str, list[str]]:
+    """(open, draft, merged or closed; what an open one adds: CI red: lint, CI green, CI pending, conflicts)."""
     word = {"merged": "merged", "closed": "closed"}.get(pr["state"]) or ("draft" if pr["draft"] else "open")
-    text = f"PR #{pr['number']} {word}"
+    more: list[str] = []
     if pr["state"] == "open":
         failed = remote._failed_checks(pr["checks"])  # None while a check runs or when there are none, [] when all passed
         if failed:
-            text += f", CI red: {', '.join(failed[:3])}"
+            more.append(f"CI red: {', '.join(failed[:3])}")
         elif failed == []:
-            text += ", CI green"
+            more.append("CI green")
         elif pr["checks"]:
-            text += ", CI pending"
+            more.append("CI pending")
         if pr["conflicts"]:
-            text += ", conflicts"
-    return text
+            more.append("conflicts")
+    return word, more
+
+
+def _pull_request_text(pr: dict) -> str:
+    word, more = _pull_request_words(pr)
+    return "".join([f"PR #{pr['number']} {word}", *(f", {x}" for x in more)])
 
 
 def _agent_item(t: dict, blocks: dict | None, now: datetime, since: datetime | None) -> Item:
@@ -514,15 +591,18 @@ def _agent_item(t: dict, blocks: dict | None, now: datetime, since: datetime | N
         state, waiting = "stopped mid-turn", True
     else:
         state, waiting = "turn not finished (Tern is not running: not checked)", False
-    parts, url = [state], None
+    parts, said, url = [state], [AGENT_SAYS.get(state, state)], None
     if t.get("shipped_at") and t.get("branch"):
         try:
             pr = agents.pr_status(t)
         except RuntimeError as e:
             parts.append(f"PR not read ({clean(e, 60)})")
+            said.append("its pull request could not be read")
         else:
             if pr:
                 parts.append(_pull_request_text(pr))
+                word, more = _pull_request_words(pr)
+                said += [f"{word} PR", *(x.replace("pending", "running") for x in more)]
                 url = _https(pr["url"])
                 waiting = waiting and pr["state"] == "open"  # merged or closed: nothing is left to do
     if t.get("role") == "desk":
@@ -531,10 +611,9 @@ def _agent_item(t: dict, blocks: dict | None, now: datetime, since: datetime | N
     cost = 0.0  # Claude Code's transcripts record no cost
     if t["engine"] == "omp":
         cost = usage.read(usage.files(t.get("session_dir"), t.get("session_file")), since.timestamp() if since else None).cost_usd
-    detail = f"${cost:.2f} {'since the last brief' if since else 'in all'}" if cost >= 0.005 else ""
     return Item(
         "agents", t["name"], clean(remote.summary(text) or t["name"], TITLE_MAX), clean(", ".join(parts), STATUS_MAX * 2), waiting,
-        written, url, detail, fresh=since is None or written > since,
+        written, url, fresh=since is None or written > since, cost=cost, phrase=", ".join(said),
     )  # fmt: skip
 
 

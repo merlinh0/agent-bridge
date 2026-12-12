@@ -1,0 +1,15 @@
+☀️ Friday Dec 11
+
+👉 First: [fix(auth): refresh token race on logout](https://github.com/acme/app/pull/14), CI red: unit.
+
+**Top 3**
+• [Marc in #payments asked about the refund cap](https://acme.slack.com/archives/D012AB3CD/p1733900000123456), mentioned you
+• [Fix the login redirect loop](https://linear.app/acme/issue/NAB-12/fix-login), blocked
+• [refactor: split the invoice mailer](https://github.com/acme/web/pull/22) by Marc, review asked, CI red: lint
+
+**Moved without you**
+• [docs: explain the retry policy](https://github.com/acme/app/pull/15), approved
+• [Export reports as CSV](https://linear.app/acme/issue/NAB-12/fix-login), in progress
+
+🤖 1 agent needs you · $0.83 yesterday
++3 more · /brief

@@ -200,6 +200,14 @@ def test_status_tells_whether_the_brief_will_come_and_what_the_last_run_did(mac)
             "failed: Telegram sendMessage failed: HTTP 400",
         ),
         ({"status": "refused", "reason": "brief.json is missing"}, "refused: brief.json is missing"),
+        (
+            {"status": "sent", "message_id": 12, "lines": 9, "cost": 0.01, "layout": "plain, because omp failed (exit 1)"},
+            "sent (message 12, 9 lines, $0.0100, plain, because omp failed (exit 1))",  # a brief without its model says why
+        ),
+        (
+            {"status": "sent", "message_id": 12, "lines": 9, "cost": 0.01, "layout": "by the model"},
+            "sent (message 12, 9 lines, $0.0100)",
+        ),
     ],
 )
 def test_status_says_how_each_kind_of_run_ended(mac, record, text):
