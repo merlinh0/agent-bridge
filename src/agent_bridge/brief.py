@@ -520,6 +520,8 @@ def _preview(
     )
     if refused := [f"{s} {tool}" for s, r in reads.items() for tool in r.refused]:
         ctx.out("read-only gate refused (not a lost read): " + ", ".join(refused))
+    if again := [f"{s} ({r.asked_again})" for s, r in reads.items() if r.asked_again]:
+        ctx.out("asked again, in the same session: " + ", ".join(again))
     how, asked = layout_run
     ctx.out(f"layout: {how}" + (f" (the run cost ${asked:.4f})" if asked else ""))
     raw = laid.message.text.encode("utf-16-le")  # entities count UTF-16 code units
@@ -596,6 +598,7 @@ def _send(
         "unavailable": [s for s, r in reads.items() if r.failure and not r.partial],
         "partial": [s for s, r in reads.items() if r.partial],
         "refused": [{"source": s, "tool": tool} for s, r in reads.items() for tool in r.refused],
+        "asked_again": [s for s, r in reads.items() if r.asked_again],
         "layout": how, "items": list(laid.entries),
     }  # fmt: skip
     for other, record in state.runs.items():

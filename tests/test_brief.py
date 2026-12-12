@@ -279,6 +279,44 @@ def test_a_dry_run_says_what_the_gate_refused_and_that_it_is_not_a_lost_read(rig
     assert "read: linear 0 item(s)" in rig.out and not any("unavailable" in line for line in rig.out)
 
 
+def test_a_slack_answer_that_cannot_be_used_is_asked_for_once_more_and_the_brief_is_whole(rig):
+    write_prefs({"slack": True})
+    found = item("slack", "C0CMWAL1RV3:1797000379.927849", "Florent: off Monday", "mention", at="2026-12-11T06:00:00Z")
+    rig.world.omp_answers["slack"] = [(0, "Here is what waits for you: …", 0.03, True), (0, json.dumps([found]), 0.02, True)]
+
+    rig.run()
+
+    assert rig.lines() == ["☀️ Friday Dec 11", "", "👉 First: Florent: off Monday, mentioned you."]  # no ⚠ line
+    record = rig.state().runs[DAY]
+    assert record["asked_again"] == ["slack"] and record["unavailable"] == [] and record["cost"] == 0.05
+    assert "C0CMWAL1RV3:1797000379.927849" in rig.state().ledger["slack"]
+
+
+def test_a_slack_answer_that_is_still_unusable_after_the_second_ask_is_the_same_failure_as_before(rig):
+    write_prefs({"slack": True})
+    rig.world.omp_answers["slack"] = (0, "Sorry, I could not do it.", 0.03, True)
+
+    rig.run()
+
+    assert rig.lines() == [
+        "☀️ Friday Dec 11",
+        "",
+        "⚠ Slack could not be read: the answer is not a JSON array, even after asking again",
+    ]
+    assert rig.state().runs[DAY]["unavailable"] == ["slack"] and rig.state().runs[DAY]["cost"] == 0.06
+    assert len(rig.world.omp_calls) == 2  # asked once more, never twice
+
+
+def test_a_dry_run_says_when_an_answer_was_asked_for_again_and_why(rig):
+    write_prefs({"slack": True})
+    rig.world.omp_answers["slack"] = [(0, "prose", 0.03, True), (0, "[]", 0.02, True)]
+
+    rig.run(dry_run=True)
+
+    assert "asked again, in the same session: slack (the answer is not a JSON array)" in rig.out
+    assert rig.out[-1].endswith("model cost: $0.0500 of $0.50")
+
+
 def test_a_partial_read_shows_what_it_found_and_prunes_nothing_it_did_not_find(rig):
     write_prefs({"slack": True})
     old = {"D012AB3CD:1733900000.123456": {"status": "dm", "first": "2026-12-10", "date": "2026-12-10"}}
@@ -362,9 +400,9 @@ def test_text_from_outside_is_one_visible_line_and_a_link_elsewhere_is_refused(r
     elsewhere = item("slack", "D012AB3CD:1733900000.123456", url="https://evil.example/archives/D012AB3CD")
     rig.world.omp_answers["slack"] = (0, json.dumps([elsewhere]), 0.0, True)
     rig.run()
-    assert (
-        rig.lines()[-1]
-        == "⚠ Slack could not be read: item 1 of the answer is not valid: its url is not an https link on slack.com"
+    assert rig.lines()[-1] == (  # asked once more, in vain: the same answer
+        "⚠ Slack could not be read: item 1 of the answer is not valid: its url is not an https link on slack.com, "
+        "even after asking again"
     )
 
 

@@ -29,6 +29,7 @@ PAGE = 50  # pull requests per GraphQL page: the largest search seen held 31
 MAX_PAGES = 6  # pages read per search before giving up (300 pull requests): a search that long is reported, never cut short
 OMP_SECONDS = 300  # omp's --max-time for one source: the longest read took 49 s (Slack, fast tier)
 OMP_GRACE_SECONDS = 30  # how much longer than --max-time the process may live before it is killed: unmeasured
+RETRY_SECONDS = 120  # omp's --max-time for the one more ask: it restates an answer from what the session holds (unmeasured)
 SYNTHESIS_SECONDS = 120  # omp's --max-time for the brief's one answer (no tool): 6.4 s over 73 items on 2026-12-12, fast tier
 MAX_ITEMS = 100  # items one Slack or Linear read may return: the most seen was 33. More is a runaway, not a brief
 TITLE_MAX = 100  # characters of a title on a line of the brief: unmeasured, a phone line
@@ -73,6 +74,7 @@ class Read:
     cost: float = 0.0  # USD an omp run spent
     partial: bool = False  # `items` is what was found, `failure` says what went wrong on the way: what is missing proves nothing
     refused: list[str] = field(default_factory=list)  # tools the read-only gate refused: nothing looked for was lost with them
+    asked_again: str | None = None  # why the first answer was not used: the run was asked once more, in the same session
 
 
 class SourceError(RuntimeError):
@@ -303,6 +305,11 @@ Answer with ONLY a JSON array: valid JSON, no prose, no code fence, no code or e
 "id": {id}; "title": one line of at most {title} characters; "url": the item's https link; "status": {status}; "waiting_on_user":
 {waiting}; "at": {at} as ISO 8601 in UTC, e.g. "2026-12-11T07:12:00Z". An empty array [] means you looked and found nothing.
 """
+AGAIN = """\
+That answer cannot be used: {why}. If your findings are complete, answer again with ONLY the JSON array, in exactly the form
+asked for, from what you have already read. If they are not (a search failed, or the id or time of an item is unknown),
+do not answer [] and do not guess: say in one sentence what is missing. Do not call any tool.
+"""
 
 
 def slack_prompt(today: date, zone: str, days: int) -> str:
@@ -314,6 +321,7 @@ def slack_prompt(today: date, zone: str, days: int) -> str:
         "of any channel.\n"
         "The Slack tools act as the user: their user id is in the tool descriptions, and slack_read_user_profile with no user id\n"
         "returns their own profile. Do not look the user up with whoami: it is refused in this run, and you do not need it.\n"
+        "Do not open files or attachments (no read_file): the text of a message is all the brief needs.\n"
         + ANSWER.format(
             source="slack",
             id='"<channel id>:<message ts>", e.g. "D012AB3CD:1733900000.123456"',
@@ -477,8 +485,12 @@ def read_omp(
 ) -> Read:  # fmt: skip
     """Slack or Linear, read by one omp run in print mode that can only read: the items, what it spent, and `partial` when a
     call of the server's tools errored on the way (the answer may be missing what that call looked for). A call the gate refused
-    is not such an error: it is in `refused`, and nothing is missing for it. SourceError when the
-    run fails, whatever it was told about the items.
+    is not such an error: it is in `refused`, and nothing is missing for it. SourceError when the run fails, whatever it was told
+    about the items.
+
+    An answer that cannot be used is asked for once more, in the same session (`--continue`: the model keeps what it read, with
+    the same tools, the same gate and the same cap, which counts the whole session) and with what was wrong with it, when a call
+    worked and the cap leaves room; a second answer that cannot be used is the failure.
 
     What keeps the run from writing, in layers: no built-in tool (`--tools ""`), only `server`'s MCP tools (`--only-mcp`), no
     approval prompt to answer (nobody is there), and confirm_gate.ts in read-only mode, loaded with `--trusted-extension` so
@@ -496,32 +508,51 @@ def read_omp(
         sessions.mkdir()
         overlay = root / "omp.yml"
         overlay.write_text("dev:\n  autoqa: false\n", encoding="utf-8")  # omp's Auto-QA tool uploads what the agent writes
-        argv = [
-            omp, "-p", *(["--model", model] if model else []), *(["--thinking", thinking] if thinking else []),
-            "--max-cost", f"{budget:.4f}", "--max-time", str(OMP_SECONDS), "--session-dir", str(sessions),
-            "--tools", "", "--only-mcp", server, "--trusted-extension", str(GATE), "--approval-mode", "write",
-            "--config", str(overlay), "--no-skills", "--no-rules", "--no-context-files", "--no-title", prompt,
-        ]  # fmt: skip
         private = {k: v for k, v in env.items() if k not in ("AGENT_BRIDGE_AGENT", "AGENT_BRIDGE_CONFIRM_DIR")}
-        done = run(
-            argv,
-            env={**private, "AGENT_BRIDGE_GATE_MODE": "read-only", "PI_AUTO_QA": "0"},
-            timeout=OMP_SECONDS + OMP_GRACE_SECONDS,
-            cwd=root,
-        )
-        try:
-            cost = usage.read(sessions.rglob("*.jsonl")).cost_usd
-        except OSError as e:  # what it spent is the budget's other half: a partial count would pass for a whole one
-            raise SourceError(f"omp's session cannot be read to count its cost ({e.strerror or e})") from e
-        if done.code == MAX_COST_EXIT:
-            raise SourceError(f"stopped at its spending cap (${budget:.2f})", cost)
-        if done.code != 0:
-            raise SourceError(f"omp failed: {_why(done)}", cost)
+
+        def ask(words: str, *, again: bool) -> tuple[proc.Done, float]:
+            """One run of omp, or (`again`) one more turn of the same session. `--max-cost` is the session's total (measured on
+            2026-12-12: a continued session starts from what it has spent), so both turns stop at the same cap."""
+            seconds = RETRY_SECONDS if again else OMP_SECONDS
+            argv = [
+                omp, "-p", *(["--model", model] if model else []), *(["--thinking", thinking] if thinking else []),
+                "--max-cost", f"{budget:.4f}", "--max-time", str(seconds), "--session-dir", str(sessions),
+                *(["--continue"] if again else []),
+                "--tools", "", "--only-mcp", server, "--trusted-extension", str(GATE), "--approval-mode", "write",
+                "--config", str(overlay), "--no-skills", "--no-rules", "--no-context-files", "--no-title", words,
+            ]  # fmt: skip
+            done = run(
+                argv,
+                env={**private, "AGENT_BRIDGE_GATE_MODE": "read-only", "PI_AUTO_QA": "0"},
+                timeout=seconds + OMP_GRACE_SECONDS,
+                cwd=root,
+            )
+            try:
+                cost = usage.read(sessions.rglob("*.jsonl")).cost_usd
+            except OSError as e:  # what it spent is the budget's other half: a partial count would pass for a whole one
+                raise SourceError(f"omp's session cannot be read to count its cost ({e.strerror or e})") from e
+            if done.code == MAX_COST_EXIT:
+                raise SourceError(f"stopped at its spending cap (${budget:.2f})", cost)
+            if done.code != 0:
+                raise SourceError(f"omp failed: {_why(done)}", cost)
+            return done, cost
+
+        done, cost = ask(prompt, again=False)
         calls = mcp_calls(sessions, server)
+        asked_again = None
         try:
             items = parse_answer(done.out, source)
-        except SourceError as e:  # a search that errored leaves the model with nothing to answer: say why, not only that
-            raise SourceError(f"{e}; {calls.summary(server)}" if calls.failed else str(e), cost) from None
+        except SourceError as invalid:  # a search that errored leaves the model with nothing to answer: say why, not only that
+            if not calls.worked or cost >= budget:  # nothing was read to answer from, or the cap leaves nothing for a second ask
+                raise SourceError(f"{invalid}; {calls.summary(server)}" if calls.failed else str(invalid), cost) from None
+            asked_again = str(invalid)
+            done, cost = ask(AGAIN.format(why=clean(invalid, 300)), again=True)
+            calls = mcp_calls(sessions, server)  # the session now holds both turns
+            try:
+                items = parse_answer(done.out, source)
+            except SourceError as still:
+                said = f"{still}, even after asking again" + (f"; {calls.summary(server)}" if calls.failed else "")
+                raise SourceError(said, cost) from None
         if not calls.worked:
             if calls.failed:
                 raise SourceError(calls.summary(server), cost)
@@ -529,8 +560,8 @@ def read_omp(
                 raise SourceError(f"no {server} tool call worked: the read-only gate refused {', '.join(calls.refused)}", cost)
             raise SourceError(f"no {server} tool call worked (is its login still valid in omp?)", cost)
         if calls.failed:
-            return Read(items, calls.summary(server), cost, partial=True, refused=calls.refused)
-    return Read(items, None, cost, refused=calls.refused)
+            return Read(items, calls.summary(server), cost, partial=True, refused=calls.refused, asked_again=asked_again)
+    return Read(items, None, cost, refused=calls.refused, asked_again=asked_again)
 
 
 def ask_omp(

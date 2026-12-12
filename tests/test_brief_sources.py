@@ -323,24 +323,27 @@ def test_a_layout_run_without_omp_or_without_budget_is_never_started(state):
 
 
 @pytest.mark.parametrize(
-    ("code", "out", "worked", "why"),
+    ("code", "out", "worked", "why", "runs"),
     [
-        (3, "Cost cap reached", True, r"^stopped at its spending cap \(\$0.50\)$"),
-        (1, "", True, r"^omp failed: error: it went wrong \(exit 1\)$"),
-        (0, "I could not reach Slack, sorry.", True, "^the answer is not a JSON array$"),
-        (0, '{"items": []}', True, "^the answer is not a JSON array of at most 100 items$"),
-        (0, "[]", False, r"^no slack tool call worked \(is its login still valid in omp\?\)$"),
-        (0, json.dumps([item("slack", SLACK_ID)] * 2), True, r"repeats D012AB3CD"),
+        (3, "Cost cap reached", True, r"^stopped at its spending cap \(\$0.50\)$", 1),
+        (1, "", True, r"^omp failed: error: it went wrong \(exit 1\)$", 1),
+        (0, "I could not reach Slack, sorry.", True, "^the answer is not a JSON array, even after asking again$", 2),
+        (0, '{"items": []}', True, "^the answer is not a JSON array of at most 100 items, even after asking again$", 2),
+        (0, "[]", False, r"^no slack tool call worked \(is its login still valid in omp\?\)$", 1),
+        (0, json.dumps([item("slack", SLACK_ID)] * 2), True, r"repeats D012AB3CD.*, even after asking again$", 2),
     ],
 )
-def test_an_omp_run_that_failed_or_cannot_be_trusted_is_a_failure_with_its_reason_and_its_cost(state, code, out, worked, why):
+def test_an_omp_run_that_failed_or_cannot_be_trusted_is_a_failure_with_its_reason_and_its_cost(
+    state, code, out, worked, why, runs
+):
     world = World()
     world.omp_answers["slack"] = (code, out, 0.04, worked)
 
     with pytest.raises(sources.SourceError, match=why) as caught:
         read_omp(world)
 
-    assert caught.value.cost == 0.04  # what it spent is counted whether or not it worked
+    assert len(world.omp_calls) == runs  # an answer that cannot be used is asked for once more, never twice
+    assert caught.value.cost == pytest.approx(0.04 * runs)  # what it spent is counted whether or not it worked
 
 
 def test_a_run_where_a_call_failed_is_a_partial_read_that_keeps_what_it_found(state):
@@ -423,6 +426,7 @@ def test_the_prompts_give_the_identity_they_need_without_looking_the_user_up():
 
     assert 'assignee "me"' in linear and "whoami" in linear  # said to be refused, so that it is not tried
     assert "slack_read_user_profile" in slack and "whoami" in slack
+    assert "read_file" in slack and "files" in slack  # a brief needs the text of a message, not what it attaches
 
 
 def test_when_every_call_failed_nothing_was_read_and_the_first_error_is_named(state):
@@ -443,9 +447,59 @@ def test_an_answer_that_cannot_be_used_says_which_calls_failed_when_some_did(sta
 
     with pytest.raises(
         sources.SourceError,
-        match=r"^the answer is not a JSON array; 1 of 2 slack tool calls failed \(search_public: ratelimited\)$",
+        match=r"^the answer is not a JSON array, even after asking again; 1 of 2 slack tool calls failed \(search_public: ratelimited\)$",
     ):
         read_omp(world)
+
+
+def test_an_answer_that_cannot_be_used_is_asked_for_once_more_in_the_same_session_with_what_was_wrong(state):
+    world = World()
+    world.omp_answers["slack"] = [
+        (0, "These are the messages that wait for you: …", 0.03, True),
+        (0, json.dumps([item("slack", SLACK_ID, "Hello", "dm")]), 0.02, True),
+    ]
+
+    done = read_omp(world)
+
+    assert [i.id for i in done.items] == [SLACK_ID] and done.failure is None and done.partial is False
+    assert done.cost == pytest.approx(0.05) and done.asked_again == "the answer is not a JSON array"
+    first, second = world.omp_calls
+    assert "--continue" not in first["argv"] and "--continue" in second["argv"]  # the same session: it keeps what it read
+    words = second["argv"][-1]
+    assert words.startswith("That answer cannot be used: the answer is not a JSON array.") and "ONLY the JSON array" in words
+    assert "Do not call any tool" in words
+    # Measured on 2026-12-12 with real Slack answers: asked only to answer again, the model padded 24 message ids with ".000000"
+    # (it had no real timestamps for them) and the answer passed. With a way out it said what was missing: a failure, as before.
+    assert "do not answer [] and do not guess" in words and "say in one sentence what is missing" in words
+    for flag in ("--only-mcp", "--trusted-extension", "--session-dir", "--max-cost", "--approval-mode", "--tools"):
+        assert (
+            second["argv"][second["argv"].index(flag) + 1] == first["argv"][first["argv"].index(flag) + 1]
+        )  # same tools, gate, cap
+    assert second["env"]["AGENT_BRIDGE_GATE_MODE"] == "read-only" and "AGENT_BRIDGE_AGENT" not in second["env"]
+
+
+def test_there_is_no_second_ask_when_no_call_worked_or_the_budget_is_spent(state):
+    world = World()
+    world.omp_answers["slack"] = (0, "Sorry, nothing.", 0.03, False)  # no call worked: nothing was read to answer from
+    with pytest.raises(sources.SourceError, match="^the answer is not a JSON array$"):
+        read_omp(world)
+    assert len(world.omp_calls) == 1
+
+    spent = World()
+    spent.omp_answers["slack"] = (0, "Sorry, nothing.", 0.5, True)  # the first run took the whole cap
+    with pytest.raises(sources.SourceError, match="^the answer is not a JSON array$") as caught:
+        read_omp(spent)
+    assert len(spent.omp_calls) == 1 and caught.value.cost == 0.5
+
+
+def test_the_second_ask_is_stopped_at_the_cap_like_any_run_and_counts_what_the_session_spent(state):
+    world = World()
+    world.omp_answers["slack"] = [(0, "Sorry, nothing.", 0.3, True), (3, "Cost cap reached", 0.2, True)]
+
+    with pytest.raises(sources.SourceError, match=r"^stopped at its spending cap \(\$0.50\)$") as caught:
+        read_omp(world)
+
+    assert caught.value.cost == pytest.approx(0.5) and "--max-cost" in world.omp_calls[1]["argv"]
 
 
 def test_an_omp_that_is_not_there_or_has_no_budget_is_never_started(state):

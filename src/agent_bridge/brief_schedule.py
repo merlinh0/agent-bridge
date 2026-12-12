@@ -134,11 +134,10 @@ def _run_text(record: dict) -> str:
         partial = f", {', '.join(record['partial'])} partly unavailable" if record.get("partial") else ""
         refused = [f"{r['source']} {r['tool']}" for r in record.get("refused", [])]
         gate = f", the gate refused {', '.join(refused)}" if refused else ""  # not a lost read: what it looked for is all there
+        twice = "".join(f", {s} asked twice" for s in record.get("asked_again", []))  # its first answer could not be used
         cost = f"${record.get('cost', 0):.4f}"
         plain = f", {launchd.clip(record['layout'])}" if str(record.get("layout", "")).startswith("plain") else ""
-        return (
-            f"sent (message {record['message_id']}, {record.get('lines', '?')} lines, {cost}{unavailable}{partial}{gate}{plain})"
-        )
+        return f"sent (message {record['message_id']}, {record.get('lines', '?')} lines, {cost}{unavailable}{partial}{gate}{twice}{plain})"
     if status == "noted":
         return f"a note instead of a second brief (message {record['message_id']}): the first run's send was never confirmed"
     if status == "sending":

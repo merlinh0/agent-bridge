@@ -217,3 +217,8 @@
 - Brief: a call the read-only gate refuses (a tool its server does not vouch for as a read, such as Linear's `whoami`) is no
   longer a failed read: it is kept apart (`refused` in the run record, `brief status`, the dry run's footer) and no `⚠` line
   follows. The Linear and Slack prompts give the identity they need without such a call.
+- Brief: a Slack or Linear answer that cannot be used (not JSON, an item that is not what was asked) is asked for once more in
+  the same omp session (`--continue`: same tools, same read-only gate, the same cap, which counts the whole session) with
+  what was wrong with it, when a call worked and the cap leaves room; if that answer is no better, the source is unavailable as
+  before ("…, even after asking again"). The run record (`asked_again`), `brief status` and the dry run's footer say which
+  sources needed it. The Slack prompt says not to open files or attachments (`read_file` failed on its `file_id` argument).

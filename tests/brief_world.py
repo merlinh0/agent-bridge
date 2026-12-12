@@ -97,7 +97,8 @@ class World:
         ] = {}  # GraphQL id → what `nodes(ids:)` answers instead (None: GitHub shows it to nobody)
         self.gh_failures: dict[str, str] = {}  # account → what gh says instead of answering
         self.nodes_failure: str | None = None
-        self.omp_answers: dict[str, tuple[int, str, float, bool]] = {}  # MCP server → (exit code, stdout, USD, a call worked)
+        # MCP server → (exit code, stdout, USD, a call worked); or a list of them, one per run of that server, the last one staying
+        self.omp_answers: dict[str, tuple[int, str, float, bool] | list[tuple[int, str, float, bool]]] = {}
         self.omp_errors: dict[str, list[tuple[str, str]]] = {}  # MCP server → (tool, what it said) of each call that errored
         # What the layout's omp run (no tool at all) answers: (exit code, stdout, USD), or a function of its prompt. It fails by
         # default: a test that is not about the model gets the plain layout.
@@ -157,19 +158,23 @@ class World:
         overlay = Path(argv[argv.index("--config") + 1]).read_text(encoding="utf-8")  # the run's temporary directory goes away
         cwd_existed = cwd is not None and Path(cwd).is_dir()
         self.omp_calls.append({"argv": list(argv), "env": dict(env), "cwd": cwd, "cwd_existed": cwd_existed, "overlay": overlay})
-        code, out, cost, worked = self.omp_answers.get(server, (0, "[]", 0.0, True))
+        answers = self.omp_answers.get(server, (0, "[]", 0.0, True))
+        if isinstance(answers, list):
+            answers = answers.pop(0) if len(answers) > 1 else answers[0]
+        code, out, cost, worked = answers
+        again = "--continue" in argv  # one more turn of the same session: its file keeps what the first run wrote
         entries = [
             {
                 "type": "message",
-                "id": "a1",
+                "id": "a2" if again else "a1",
                 "timestamp": NOW.isoformat(),
                 "message": {"role": "assistant", "usage": {"cost": {"total": cost}}},
             }
         ]
-        if worked:
+        if worked and not again:
             name = f"mcp__{server}_search"
             entries.append({"type": "message", "id": "t1", "message": {"role": "toolResult", "toolName": name, "isError": False}})
-        for n, (tool, said) in enumerate(self.omp_errors.get(server, ()), 1):
+        for n, (tool, said) in enumerate([] if again else self.omp_errors.get(server, ()), 1):
             message = {
                 "role": "toolResult",
                 "toolName": f"mcp__{server}_{tool}",
@@ -177,7 +182,8 @@ class World:
                 "content": [{"type": "text", "text": said}],
             }
             entries.append({"type": "message", "id": f"e{n}", "message": message})
-        (sessions / "session.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        with (sessions / "session.jsonl").open("a" if again else "w", encoding="utf-8") as session:
+            session.write("".join(json.dumps(e) + "\n" for e in entries))
         return proc.Done(code, out, "" if code == 0 else "error: it went wrong")
 
     def omp_servers(self) -> list[str]:

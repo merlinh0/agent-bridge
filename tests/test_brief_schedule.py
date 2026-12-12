@@ -219,6 +219,10 @@ def test_status_tells_whether_the_brief_will_come_and_what_the_last_run_did(mac)
             },
             "sent (message 12, 9 lines, $0.0100, the gate refused linear whoami, slack send_message)",
         ),
+        (
+            {"status": "sent", "message_id": 12, "lines": 9, "cost": 0.05, "layout": "by the model", "asked_again": ["slack"]},
+            "sent (message 12, 9 lines, $0.0500, slack asked twice)",
+        ),
     ],
 )
 def test_status_says_how_each_kind_of_run_ended(mac, record, text):
