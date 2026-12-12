@@ -340,7 +340,8 @@ def linear_prompt(today: date, zone: str) -> str:
         "is In Progress (a started state) or Blocked (a state or label named Blocked, or an unresolved blocking relation). Nothing else: no\n"
         "Backlog, Todo, Done or cancelled issue.\n"
         'The user is "me": pass assignee "me" to the issue list. Do not look the user up with whoami: it is refused in this run,\n'
-        "and you do not need it.\n"
+        'and you do not need it. Pass fields: ["title", "url", "status", "statusType", "labels", "updatedAt"] to the issue\n'
+        "list, so that its result stays short (the tool refuses any other field name, and the id always comes back).\n"
         + ANSWER.format(
             source="linear",
             id='the issue identifier, e.g. "NAB-123"',

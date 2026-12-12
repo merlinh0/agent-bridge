@@ -429,6 +429,15 @@ def test_the_prompts_give_the_identity_they_need_without_looking_the_user_up():
     assert "read_file" in slack and "files" in slack  # a brief needs the text of a message, not what it attaches
 
 
+def test_the_linear_prompt_names_the_fields_the_issue_list_accepts_so_that_the_call_is_not_refused_for_a_wrong_one():
+    # Measured on 2026-12-12 with real reads: 4 of 8 ended "partly read" because the model asked list_issues for a field name
+    # (the eighth of its `fields`) that the tool does not know. These six are in the tool's enum, and `id` always comes back.
+    linear = " ".join(sources.linear_prompt(NOW.date(), "Europe/Paris").split())
+
+    assert 'fields: ["title", "url", "status", "statusType", "labels", "updatedAt"]' in linear
+    assert "refuses any other field name" in linear
+
+
 def test_when_every_call_failed_nothing_was_read_and_the_first_error_is_named(state):
     world = World()
     world.omp_answers["slack"] = (0, "[]", 0.03, False)

@@ -222,3 +222,6 @@
   what was wrong with it, when a call worked and the cap leaves room; if that answer is no better, the source is unavailable as
   before ("…, even after asking again"). The run record (`asked_again`), `brief status` and the dry run's footer say which
   sources needed it. The Slack prompt says not to open files or attachments (`read_file` failed on its `file_id` argument).
+- Brief: the Linear prompt names the fields to ask the issue list for (`title`, `url`, `status`, `statusType`, `labels`,
+  `updatedAt`). Without it the model passed a name the tool does not know on 4 of 8 real reads (2026-12-12), and each of those
+  ended with "Linear was only partly read"; with it, 0 of 8, and a read takes 6 s instead of 11.
