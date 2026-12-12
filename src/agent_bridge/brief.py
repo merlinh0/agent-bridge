@@ -522,6 +522,8 @@ def _preview(
         ctx.out("read-only gate refused (not a lost read): " + ", ".join(refused))
     if again := [f"{s} ({r.asked_again})" for s, r in reads.items() if r.asked_again]:
         ctx.out("asked again, in the same session: " + ", ".join(again))
+    if dropped := [f"{s} {r.dropped}" for s, r in reads.items() if r.dropped]:
+        ctx.out("dropped: id not verifiable: " + ", ".join(dropped))
     how, asked = layout_run
     ctx.out(f"layout: {how}" + (f" (the run cost ${asked:.4f})" if asked else ""))
     raw = laid.message.text.encode("utf-16-le")  # entities count UTF-16 code units
@@ -583,8 +585,8 @@ def _send(
         for item in read.items:
             if (source, item.id) in shown:
                 known[item.id] = {"status": item.status, "first": known.get(item.id, {}).get("first", day), "date": day}
-        if read.failure is not None:
-            continue  # what could not be read is neither closed nor read: the ledger and the bookmark stay as they were
+        if read.failure is not None or read.dropped:
+            continue  # what could not be read, or whose id could not be verified, is neither closed nor read: ledger and bookmark stay
         for gone in set(known) - {item.id for item in read.items}:
             del known[gone]  # reported, and not there any more: answered, merged, done
         if read.items and source not in left_out:  # a source with a line cut would lose it for good if its bookmark moved
@@ -599,6 +601,7 @@ def _send(
         "partial": [s for s, r in reads.items() if r.partial],
         "refused": [{"source": s, "tool": tool} for s, r in reads.items() for tool in r.refused],
         "asked_again": [s for s, r in reads.items() if r.asked_again],
+        "dropped": {s: r.dropped for s, r in reads.items() if r.dropped},
         "layout": how, "items": list(laid.entries),
     }  # fmt: skip
     for other, record in state.runs.items():

@@ -317,6 +317,54 @@ def test_a_dry_run_says_when_an_answer_was_asked_for_again_and_why(rig):
     assert rig.out[-1].endswith("model cost: $0.0500 of $0.50")
 
 
+def test_a_slack_item_whose_id_cannot_be_verified_is_left_out_quietly_and_the_read_is_not_taken_for_whole(rig):
+    write_prefs({"slack": True})
+    old = {"D012AB3CD:1733900000.123456": {"status": "dm", "first": "2026-12-10", "date": "2026-12-10"}}
+    brief.State({"slack": "2026-12-10T10:00:00Z"}, {"slack": old}, {}).save(brief.state_path())
+    real = item("slack", "C0CMWAL1RV3:1797000379.927849", "Florent: off Monday", "mention", at="2026-12-11T06:00:00Z")
+    padded = item("slack", "C0AAZERHHUP:1796999643.000000", "Bot: sending failed", "mention", at="2026-12-11T05:00:00Z")
+    rig.world.omp_answers["slack"] = (0, json.dumps([real, padded]), 0.02, True)
+
+    rig.run()
+
+    assert rig.lines() == [
+        "☀️ Friday Dec 11",
+        "",
+        "👉 First: Florent: off Monday, mentioned you.",
+    ]  # no ⚠ line, no link to a guess
+    state = rig.state()
+    assert (
+        state.runs[DAY]["dropped"] == {"slack": 1} and state.runs[DAY]["unavailable"] == [] and state.runs[DAY]["partial"] == []
+    )
+    assert set(state.ledger["slack"]) == {"D012AB3CD:1733900000.123456", "C0CMWAL1RV3:1797000379.927849"}  # nothing is "closed"
+    assert state.bookmarks["slack"] == "2026-12-10T10:00:00Z"  # by a read that left something out, and the bookmark stays
+
+
+def test_a_slack_answer_whose_every_item_was_dropped_ends_the_brief_with_a_warning(rig):
+    write_prefs({"slack": True})
+    rig.world.omp_answers["slack"] = (0, json.dumps([item("slack", "C0CMWAL1RV3:1797000379.000000")]), 0.02, True)
+
+    rig.run()
+
+    assert rig.lines() == [
+        "☀️ Friday Dec 11",
+        "",
+        "⚠ Slack could not be read: every item of the answer was dropped: id not verifiable",
+    ]
+    assert rig.state().runs[DAY]["unavailable"] == ["slack"] and rig.state().runs[DAY]["dropped"] == {}
+
+
+def test_a_dry_run_says_how_many_items_were_dropped_for_an_id_that_cannot_be_verified(rig):
+    write_prefs({"slack": True})
+    kept = item("slack", "C0CMWAL1RV3:1797000379.927849", "Florent: off Monday", "mention")
+    padded = item("slack", "C0AAZERHHUP:1796999643.000000", "Bot: sending failed", "mention")
+    rig.world.omp_answers["slack"] = (0, json.dumps([kept, padded]), 0.02, True)
+
+    rig.run(dry_run=True)
+
+    assert "dropped: id not verifiable: slack 1" in rig.out and "read: slack 1 item(s)" in rig.out
+
+
 def test_a_partial_read_shows_what_it_found_and_prunes_nothing_it_did_not_find(rig):
     write_prefs({"slack": True})
     old = {"D012AB3CD:1733900000.123456": {"status": "dm", "first": "2026-12-10", "date": "2026-12-10"}}

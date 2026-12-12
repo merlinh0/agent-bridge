@@ -551,6 +551,57 @@ def test_one_element_that_is_not_what_was_asked_makes_the_whole_answer_unusable(
 
 
 @pytest.mark.parametrize(
+    "ident",
+    [
+        "C0CMWAL1RV3:1797000379.000000",  # six zeros: a time that was padded, not read (measured on 2026-12-12: the model did it)
+        "C0CMWAL1RV3:1797000379",  # no fraction: the tool gave the model a truncated time
+        "C0CMWAL1RV3:1797000379.9278",  # four digits
+        "C0CMWAL1RV3:1797000379.9278491",  # seven digits
+        "C0CMWAL1RV3:17970003799278.491",  # milliseconds, not seconds
+        "C0CMWAL1RV3:1797000379.00",
+    ],
+)
+def test_a_slack_item_whose_id_is_not_a_real_message_time_is_dropped_and_counted_never_linked(ident):
+    real, also = SLACK_ID, "C012AB3CD:1733900001.000100"  # a fraction of 000100 is a time: only all zeros is not
+
+    items, dropped = sources.parse_answer(json.dumps([item("slack", real), item("slack", ident), item("slack", also)]), "slack")
+
+    assert [i.id for i in items] == [real, also] and dropped == 1
+
+
+def test_an_item_that_is_malformed_still_makes_the_whole_answer_unusable_beside_a_dropped_one():
+    padded = "C0CMWAL1RV3:1797000379.000000"
+    with pytest.raises(sources.SourceError, match="item 2 of the answer is not valid: 'general' is not a slack id"):
+        sources.parse_answer(json.dumps([item("slack", padded), item("slack", "general")]), "slack")
+    with pytest.raises(sources.SourceError, match="item 1 of the answer is not valid: its url is not an https link on slack.com"):
+        sources.parse_answer(json.dumps([item("slack", padded, url="https://evil.example/x")]), "slack")  # not excused
+
+
+def test_a_read_that_dropped_some_items_keeps_the_rest_and_counts_the_others_quietly(state):
+    world = World()
+    padded = item("slack", "C0CMWAL1RV3:1797000379.000000", "Padded", "mention")
+    world.omp_answers["slack"] = (0, json.dumps([item("slack", SLACK_ID, "Hello", "dm"), padded]), 0.04, True)
+
+    done = read_omp(world)
+
+    assert [i.id for i in done.items] == [SLACK_ID] and done.dropped == 1
+    assert done.failure is None and done.partial is False and len(world.omp_calls) == 1  # quiet, and not asked again
+
+
+def test_a_read_whose_every_item_was_dropped_is_unusable_and_is_not_asked_again(state):
+    world = World()
+    padded = [item("slack", "C0CMWAL1RV3:1797000379.000000"), item("slack", "D012AB3CD:1733900000")]
+    world.omp_answers["slack"] = (0, json.dumps(padded), 0.04, True)
+
+    with pytest.raises(sources.SourceError, match=r"^every item of the answer was dropped: id not verifiable$") as caught:
+        read_omp(world)
+
+    assert (
+        caught.value.cost == 0.04 and len(world.omp_calls) == 1
+    )  # the model has no real times to give: asking again cannot help
+
+
+@pytest.mark.parametrize(
     ("source", "ident", "url"),
     [
         ("slack", SLACK_ID, "https://evil.example\\.slack.com/x"),  # a browser reads \ as /: the host it opens is evil.example
@@ -597,7 +648,7 @@ def test_the_links_the_real_slack_and_linear_give_are_still_accepted():
             "https://linear.app/naboo-team/issue/EVENT-636/one-event-app-data-contract-for-the-app-and-the-pwa",
         ),
     ]:
-        (only,) = sources.parse_answer(json.dumps([item(source, ident, url=url)]), source)
+        (only,), _ = sources.parse_answer(json.dumps([item(source, ident, url=url)]), source)
         assert only.url == url
 
 
@@ -608,16 +659,16 @@ def test_an_answer_in_a_code_fence_is_read_and_the_text_in_it_is_cleaned():
         + "\n```"
     )
 
-    (only,) = sources.parse_answer(text, "linear")
+    (only,), _ = sources.parse_answer(text, "linear")
 
     assert (only.title, only.status, only.waiting, only.url) == ("Fix login ⟨U+200B⟩ now", "In Progress", False, LINEAR_URL)
     assert only.at == datetime(2026, 12, 11, 7, 0, tzinfo=timezone.utc)  # any offset, kept as UTC
-    assert sources.parse_answer("[]", "linear") == []
+    assert sources.parse_answer("[]", "linear") == ([], 0)
 
 
 def test_a_slack_status_and_a_linear_state_are_said_in_plain_words():
     def said(source: str, ident: str, status: str) -> str:
-        (only,) = sources.parse_answer(json.dumps([item(source, ident, status=status)]), source)
+        (only,), _ = sources.parse_answer(json.dumps([item(source, ident, status=status)]), source)
         return only.phrase
 
     assert [said("slack", SLACK_ID, s) for s in ("mention", "dm", "Thread reply")] == [

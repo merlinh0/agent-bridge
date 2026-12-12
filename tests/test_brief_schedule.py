@@ -223,6 +223,10 @@ def test_status_tells_whether_the_brief_will_come_and_what_the_last_run_did(mac)
             {"status": "sent", "message_id": 12, "lines": 9, "cost": 0.05, "layout": "by the model", "asked_again": ["slack"]},
             "sent (message 12, 9 lines, $0.0500, slack asked twice)",
         ),
+        (
+            {"status": "sent", "message_id": 12, "lines": 9, "cost": 0.02, "layout": "by the model", "dropped": {"slack": 2}},
+            "sent (message 12, 9 lines, $0.0200, slack 2 dropped: id not verifiable)",
+        ),
     ],
 )
 def test_status_says_how_each_kind_of_run_ended(mac, record, text):

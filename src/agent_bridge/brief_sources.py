@@ -75,12 +75,18 @@ class Read:
     partial: bool = False  # `items` is what was found, `failure` says what went wrong on the way: what is missing proves nothing
     refused: list[str] = field(default_factory=list)  # tools the read-only gate refused: nothing looked for was lost with them
     asked_again: str | None = None  # why the first answer was not used: the run was asked once more, in the same session
+    dropped: int = 0  # items left out because their id could not be verified (a Slack message time that is not Slack's): quiet
 
 
 class SourceError(RuntimeError):
     def __init__(self, reason: str, cost: float = 0.0) -> None:
         super().__init__(reason)
         self.cost = cost
+
+
+class Unverifiable(ValueError):
+    """An item that is well formed and whose id cannot be verified (a Slack message time that is not one): the brief leaves it out
+    and counts it, since a link made from that id points at no message. The rest of the answer stands."""
 
 
 def clean(text: object, limit: int) -> str:
@@ -291,7 +297,11 @@ def recheck_github(
 
 # --- Slack and Linear, through omp -----------------------------------------------------------------------------------
 
-ID_SHAPE = {"slack": re.compile(r"[A-Z][A-Z0-9]{2,}:\d{9,11}\.\d{3,6}"), "linear": re.compile(r"[A-Z][A-Z0-9]*-\d{1,7}")}
+ID_SHAPE = {"slack": re.compile(r"[A-Z][A-Z0-9]{2,}:\d+(?:\.\d+)?"), "linear": re.compile(r"[A-Z][A-Z0-9]*-\d{1,7}")}
+# Slack's own message time: seconds, a dot and six digits (`1733900000.123456`), never all zeros in a time that was read. Any other
+# fraction was cut short or padded by the model (measured on 2026-12-12: 24 ids padded with `.000000`), and the link made from it
+# points at no message.
+SLACK_TS = re.compile(r"\d{9,11}\.(?!0{6}$)\d{6}")
 HOSTS = {"slack": "slack.com", "linear": "linear.app"}
 ITEM_KEYS = frozenset({"source", "id", "title", "url", "status", "waiting_on_user", "at"})
 # What every omp read is told, apart from what to look for.
@@ -353,9 +363,10 @@ def linear_prompt(today: date, zone: str) -> str:
     )
 
 
-def parse_answer(text: str, source: str) -> list[Item]:
-    """The items of an omp answer: a JSON array, alone or in one code fence, every element exactly what the prompt asked for.
-    One element that is not makes the whole answer unusable (SourceError): a list that is partly guessed at is not a brief."""
+def parse_answer(text: str, source: str) -> tuple[list[Item], int]:
+    """The items of an omp answer, and how many were left out: a JSON array, alone or in one code fence, every element exactly
+    what the prompt asked for. One element that is not makes the whole answer unusable (SourceError): a list that is partly
+    guessed at is not a brief. An element that is well formed but whose id cannot be verified (`Unverifiable`) is dropped."""
     body = text.strip()
     if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body, re.DOTALL):
         body = fenced[1]
@@ -366,15 +377,19 @@ def parse_answer(text: str, source: str) -> list[Item]:
     if not isinstance(data, list) or len(data) > MAX_ITEMS:
         raise SourceError(f"the answer is not a JSON array of at most {MAX_ITEMS} items")
     items: dict[str, Item] = {}
+    dropped = 0
     for n, entry in enumerate(data, 1):
         try:
             item = _answer_item(entry, source)
+        except Unverifiable:
+            dropped += 1
+            continue
         except (ValueError, TypeError) as e:
             raise SourceError(f"item {n} of the answer is not valid: {e}") from None
         if item.id in items:
             raise SourceError(f"item {n} of the answer repeats {item.id}")
         items[item.id] = item
-    return list(items.values())
+    return list(items.values()), dropped
 
 
 def _answer_phrase(source: str, status: str) -> str:
@@ -412,6 +427,8 @@ def _answer_item(entry: object, source: str) -> Item:
         raise ValueError(f"its url is not an https link on {HOSTS[source]}")
     if (at := parse_time(entry["at"])) is None:
         raise ValueError("its time is not ISO 8601 with an offset")
+    if source == "slack" and not SLACK_TS.fullmatch(ident.partition(":")[2]):  # last: what else is wrong with it comes first
+        raise Unverifiable(f"{ident!r} does not end with a message time Slack gives")
     said = clean(status, STATUS_MAX)
     return Item(source, ident, clean(title, TITLE_MAX), said, waiting, at, url, phrase=_answer_phrase(source, said))
 
@@ -542,7 +559,7 @@ def read_omp(
         calls = mcp_calls(sessions, server)
         asked_again = None
         try:
-            items = parse_answer(done.out, source)
+            items, dropped = parse_answer(done.out, source)
         except SourceError as invalid:  # a search that errored leaves the model with nothing to answer: say why, not only that
             if not calls.worked or cost >= budget:  # nothing was read to answer from, or the cap leaves nothing for a second ask
                 raise SourceError(f"{invalid}; {calls.summary(server)}" if calls.failed else str(invalid), cost) from None
@@ -550,7 +567,7 @@ def read_omp(
             done, cost = ask(AGAIN.format(why=clean(invalid, 300)), again=True)
             calls = mcp_calls(sessions, server)  # the session now holds both turns
             try:
-                items = parse_answer(done.out, source)
+                items, dropped = parse_answer(done.out, source)
             except SourceError as still:
                 said = f"{still}, even after asking again" + (f"; {calls.summary(server)}" if calls.failed else "")
                 raise SourceError(said, cost) from None
@@ -560,9 +577,14 @@ def read_omp(
             if calls.refused:
                 raise SourceError(f"no {server} tool call worked: the read-only gate refused {', '.join(calls.refused)}", cost)
             raise SourceError(f"no {server} tool call worked (is its login still valid in omp?)", cost)
+        if dropped and not items:  # the model has no real time to give for them: a second ask cannot help
+            said = "every item of the answer was dropped: id not verifiable"
+            raise SourceError(said + (f"; {calls.summary(server)}" if calls.failed else ""), cost)
         if calls.failed:
-            return Read(items, calls.summary(server), cost, partial=True, refused=calls.refused, asked_again=asked_again)
-    return Read(items, None, cost, refused=calls.refused, asked_again=asked_again)
+            return Read(
+                items, calls.summary(server), cost, partial=True, refused=calls.refused, asked_again=asked_again, dropped=dropped
+            )
+    return Read(items, None, cost, refused=calls.refused, asked_again=asked_again, dropped=dropped)
 
 
 def ask_omp(

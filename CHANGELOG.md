@@ -225,3 +225,7 @@
 - Brief: the Linear prompt names the fields to ask the issue list for (`title`, `url`, `status`, `statusType`, `labels`,
   `updatedAt`). Without it the model passed a name the tool does not know on 4 of 8 real reads (2026-12-12), and each of those
   ended with "Linear was only partly read"; with it, 0 of 8, and a read takes 6 s instead of 11.
+- Brief: a Slack item whose id is not a real message time (`digits.6digits`, not all zeros: the model cut it short or padded it,
+  and the link made from it points at no message) is dropped and counted, quietly: `dropped` in the run record, `brief status`
+  and `dropped: id not verifiable` in the dry run's footer. The read is then not taken for whole (nothing is closed, the
+  bookmark stays), and the brief shows a `⚠` line only when every item of the answer was dropped.
